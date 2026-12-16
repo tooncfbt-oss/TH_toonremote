@@ -1,0 +1,20 @@
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Compiled native DLLs (bundled in .nvda-addon releases)
+lib/*.dll
+lib/x86/*.dll
+
+# Packaging & build outputs
+*.nvda-addon
+dist/
+build/
+
+# Secrets & OS metadata
+.env
+.dev.vars
+.DS_Store
+Thumbs.db

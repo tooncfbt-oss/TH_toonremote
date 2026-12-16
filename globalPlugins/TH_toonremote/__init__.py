@@ -1,0 +1,687 @@
+"""TH Toon Remote for NVDA."""
+
+import addonHandler
+import api
+import config
+import core
+import globalCommands
+import globalPluginHandler
+import globalVars
+import gui
+from gui.settingsDialogs import NVDASettingsDialog
+from logHandler import log
+from scriptHandler import script
+import tones
+import ui
+from utils.security import isRunningOnSecureDesktop
+import wx
+
+from queue import Queue
+import time
+
+from .remote.configuration import getRemoteConfig, register
+try:
+	register()
+except Exception:
+	pass
+
+from .dialogs import CertificateDialog, ConnectDialog, ToonRemoteSettingsPanel, key_error, privacy_label, settingsChanged
+from . import debuglog, p2p as p2p_mod, updater
+from .files import Files
+from .i18n import tr as _
+from .p2p import P2PPeer
+from .remote import cues
+from .remote.compat import delayedMessage
+from .remote.client import RemoteClient
+from .remote.connectionInfo import ConnectionMode, Privacy
+from .remote.protocol import RemoteMessageType as Message
+from .voice import Voice
+
+
+class GlobalPlugin(globalPluginHandler.GlobalPlugin):
+	scriptCategory = _("TH Toon Remote")
+
+	def __init__(self):
+		super().__init__()
+		log.info("TH Toon Remote started")
+		register()
+		self.voice = None
+		self.files = None
+		self.p2p = None
+		self.p2pFileQueue = None
+		self.p2pPeerOrigin = None
+		self.p2pUnavailable = False
+		self._p2pFallbackTimer = None
+		self.connectionMode = "relay"
+		self.peerPrivacy = {}
+		self.micAutoDone = False  # "Turn on the microphone when connected" already applied in this connection
+		self.announcedPrivacy = None
+		# the microphone starts off; Alt+NVDA+M turns it on (or the "Turn on the microphone when connected" option)
+		self.manualMicMute = True
+		# Alt+NVDA+U: silence the other computer's microphone here (user 2026-12-01; was part of Mute remote, Home)
+		self.voicePlaybackMuted = False
+		self.reportedNoMicrophone = False
+		self.menu = None
+		self.connectDialog = None
+		self.certificateDialog = None
+		self.terminated = False
+		self.started = False
+		self.client = RemoteClient(self._refresh, self._joined, self._lost, self._certificate_prompt)
+		send_keys = getattr(globalCommands.commands, "script_sendKeys", None)
+		if send_keys is not None:
+			self.client.registerLocalScript(send_keys)
+		for name in (
+			"script_connect", "script_disconnect", "script_muteRemote", "script_clipboard",
+			"script_sendFile", "script_sendSAS", "script_muteMicrophone", "script_muteOtherMicrophone", "script_toggleControl",
+			"script_connectionStatus",
+		):
+			self.client.registerLocalScript(getattr(self, name))
+		self.menuAvailable = not (isRunningOnSecureDesktop() or globalVars.appArgs.secure)
+		if self.menuAvailable:
+			self._create_menu()
+			NVDASettingsDialog.categoryClasses.append(ToonRemoteSettingsPanel)
+			settingsChanged.register(self._refresh)
+			core.postNvdaStartup.register(self._startup)
+			self._refresh()
+
+	def _startup(self):
+		if self.started:
+			return
+		self.started = True
+		updater.check_in_background()  # quietly: says something only when a newer version is on GitHub
+		try:
+			builtin_enabled = config.conf["remote"]["enabled"]
+		except Exception:
+			builtin_enabled = False
+		if builtin_enabled:
+			log.warning("NVDA built-in Remote Access and TH Toon Remote are both enabled")
+			delayedMessage(_("NVDA Remote Access is also on; turn it off in NVDA settings to avoid conflicts."))
+		cfg = getRemoteConfig()
+		if cfg["autoconnect"]:
+			if error := key_error(cfg["key"]):
+				delayedMessage(error)
+			else:
+				self.client.connect(ConnectionMode(cfg["mode"]), cfg["key"], Privacy.NORMAL)
+
+	def _create_menu(self):
+		self.tray = gui.mainFrame.sysTrayIcon
+		self.menu = wx.Menu()
+		self.menuHandlers = []
+		self.connectionItem = self._menu_item(_("Connect..."), self._toggle_connection)
+		self.muteItem = self._menu_item(_("Mute remote"), self._toggle_mute)
+		self.clipItem = self._menu_item(_("Send clipboard"), self.client.pushClipboard)
+		self.fileItem = self._menu_item(_("Send file..."), self._send_file)
+		self.sasItem = self._menu_item(_("Send Control+Alt+Delete"), self.client.sendSAS)
+		self.micItem = self._menu_item(_("Mute microphone"), self._toggle_mic)
+		self.otherMicItem = self._menu_item(_("Mute the other computer's microphone"), self._toggle_other_mic)
+		self.statusItem = self._menu_item(_("Connection status"), self._announce_connection_status)
+		self.copyLogItem = self._menu_item(_("Copy debug log"), self._copy_debug_log)
+		self.optionsItem = self._menu_item(_("Options..."), self._options)
+		self.submenuItem = self.tray.toolsMenu.AppendSubMenu(self.menu, _("&TH Toon Remote"))
+
+	def _menu_item(self, label, action):
+		item = self.menu.Append(wx.ID_ANY, label)
+
+		def run(event):
+			wx.CallAfter(action)
+
+		self.tray.Bind(wx.EVT_MENU, run, item)
+		self.menuHandlers.append((item, run))
+		return item
+
+	def _refresh(self):
+		if self.menu is None:
+			return
+		connected = self.client.isConnected()
+		self.client.localMachine.isMuted = self.client.manualMute
+		if self.voice:
+			self.voice.set_muted(self.manualMicMute)
+			self.voice.set_playback_muted(self.voicePlaybackMuted)
+		self.connectionItem.SetItemLabel(_("Disconnect") if self.client.pending else _("Connect..."))
+		self.muteItem.SetItemLabel(_("Unmute remote") if self.client.manualMute else _("Mute remote"))
+		self.clipItem.SetItemLabel(_("Send clipboard"))
+		self.fileItem.SetItemLabel(_("Send file..."))
+		self.sasItem.SetItemLabel(_("Send Control+Alt+Delete"))
+		self.micItem.SetItemLabel(_("Unmute microphone") if self.manualMicMute else _("Mute microphone"))
+		self.statusItem.SetItemLabel(_("Connection status"))
+		self.copyLogItem.SetItemLabel(_("Copy debug log"))
+		self.optionsItem.SetItemLabel(_("Options..."))
+		for item in (self.muteItem, self.clipItem):
+			item.Enable(connected)
+		self.fileItem.Enable(self._files_allowed())
+		self.micItem.Enable(self._mic_allowed())
+		self.otherMicItem.SetItemLabel(
+			_("Unmute the other computer's microphone") if self.voicePlaybackMuted else _("Mute the other computer's microphone"))
+		self.otherMicItem.Enable(self._mic_allowed())
+		self.statusItem.Enable(connected)
+		self.sasItem.Enable(connected and self.client.controller)
+
+	# ------------------------------------------------------------ privacy
+	# Each side tells the other its Privacy choice (TOON_PRIVACY). The microphone and file transfer work only
+	# when both sides allow them; control and the clipboard always work. Each side also enforces its own
+	# choice: it never starts its microphone or accepts a file that its own choice forbids.
+
+	def _own_privacy(self):
+		info = self.client.info
+		return info.privacy if info is not None else Privacy.NORMAL
+
+	def _mic_allowed(self):
+		return (
+			self.client.isConnected() and self._own_privacy().allowsMic
+			and bool(self.peerPrivacy) and all(p.allowsMic for p in self.peerPrivacy.values())
+		)
+
+	def _files_allowed(self):
+		return (
+			self.client.isConnected() and self._own_privacy().allowsFiles
+			and bool(self.peerPrivacy) and all(p.allowsFiles for p in self.peerPrivacy.values())
+		)
+
+	def _send_privacy(self, force=False, **kwargs):
+		transport = self.client.transport
+		session = self.client.session
+		# Alone in the room, the relay would answer "nvda_not_connected" ("Remote NVDA not connected" is
+		# spoken); whoever joins later gets our choice from the client_joined event instead.
+		# force: a peer just told us its choice, so someone is surely there (the joiner's own count may still be 0)
+		if transport is not None and session is not None and (force or session.connectedClientsCount > 0):
+			transport.send(Message.TOON_PRIVACY, privacy=str(self._own_privacy()))
+
+	def _on_privacy(self, privacy=None, origin=None):
+		try:
+			value = Privacy(privacy)
+		except ValueError:
+			return
+		if type(origin) is not int:
+			return
+		new_peer = origin not in self.peerPrivacy
+		self.peerPrivacy[origin] = value
+		if self.p2pPeerOrigin is None:
+			self.p2pPeerOrigin = origin
+		if new_peer:
+			self._report_peer(value)
+		# Bug fix 2026-12-01 (key "antant", controlled side could not turn its microphone on): the computer that
+		# joins second runs _joined before the room's client list is counted, so it never sent its choice and the
+		# first computer never learned that the microphone is allowed. Answer every new peer with our own choice.
+		if new_peer:
+			self._send_privacy(force=True)
+		self._apply_privacy()
+
+	def _on_peer_left(self, user_id=None, client=None):
+		peer = client.get("id") if isinstance(client, dict) else user_id
+		# announcedPrivacy is kept: when the same kind of computer comes back (a reconnect), the connection type
+		# is not said again; it is said only if what is allowed changes
+		self.peerPrivacy.pop(peer, None)
+		if not self.peerPrivacy:
+			self._stop_p2p()
+
+	# ------------------------------------------------------------ connection report (user 2026-12-04)
+	# "Target connected with Normal connection, match" on the controlling computer, "Controller connected with ...,
+	# not match" on the controlled one. An TH Toon Remote peer tells its type (TOON_PRIVACY); a plain NVDA Remote /
+	# Remote Access never does, so in an old-Remote room a peer that stays silent for 3 s is reported as old Remote.
+
+	def _report_peer(self, privacy):
+		if not getRemoteConfig()["reportConnectionTypes"]:
+			return
+		mine = self._own_privacy()
+		label = cues.report_label(privacy)
+		if self.client.controller:
+			text = _("Target connected with {type}").format(type=label)
+		else:
+			text = _("Controller connected with {type}").format(type=label)
+		result = _("match") if privacy == mine else _("not match")
+		delayedMessage(f"{text}, {result}")
+
+	def _on_client_joined(self, client=None, **kwargs):
+		self._send_privacy()
+		if self.client.controller:
+			self._stop_p2p()
+			self._schedule_p2p_fallback(1500)
+		else:
+			self._stop_p2p()
+			self._maybe_start_p2p()
+			if self.p2p is not None and getRemoteConfig()["enableP2P"] and self.client.isConnected():
+				self.client.transport.send(Message.TOON_P2P_SIGNAL, kind="ready")
+
+	def _apply_privacy(self):
+		if not self.peerPrivacy or not self.client.isConnected():
+			return
+		mic, files = self._mic_allowed(), self._files_allowed()
+		turnOn = False
+		if mic and not self.micAutoDone:
+			# once per connection, so a peer that reconnects does not turn the microphone on again
+			self.micAutoDone = True
+			if getRemoteConfig()["micOnConnect"] and self.manualMicMute:
+				self.manualMicMute = False
+				turnOn = True
+		if mic and self.voice is None:
+			self._start_voice(self.client.info)
+		elif not mic and self.voice is not None:
+			self.voice.stop()
+			self.voice = None
+		self._refresh()
+		state = (mic, files)
+		if state != self.announcedPrivacy:
+			self.announcedPrivacy = state
+			if not (mic and files):
+				if mic:
+					text = _("Connection: {privacy}").format(privacy=privacy_label(Privacy.MIC))
+				elif files:
+					text = _("Connection: {privacy}").format(privacy=privacy_label(Privacy.FILES))
+				else:
+					text = _("Connection: {privacy}").format(privacy=privacy_label(Privacy.CONTROL))
+				delayedMessage(text)
+		if turnOn:
+			# after "Connection: ..." (a delayed message); the same cue as Alt+NVDA+M
+			wx.CallLater(300, self._mic_cue)
+
+	def _start_voice(self, info):
+		voice = Voice(
+			info.key, self.client.controller, log, lambda: wx.CallAfter(self._no_microphone, voice),
+			muted=self.manualMicMute, room=info.room, relay_url=info.relayUrl,
+			p2p_send=lambda pkt: self.p2p.send_voice(pkt) if self.p2p is not None else False,
+		)
+		self.voice = voice
+		self._refresh()
+		voice.start()
+
+	def _send_p2p_control(self, text: str) -> bool:
+		peer = self.p2p
+		session = self.client.session
+		if peer is None or session is None or session.connectedClientsCount != 1:
+			return False
+		return peer.send_control(text)
+
+	def _maybe_start_p2p(self):
+		if self.p2pUnavailable:
+			return
+		if self.p2p is not None:
+			if self.p2p.is_dead:
+				self._stop_p2p()
+			else:
+				return
+		if not self.client.isConnected():
+			return
+		if not getRemoteConfig()["enableP2P"]:
+			return
+		session = self.client.session
+		if session is None or session.connectedClientsCount <= 0:
+			return
+		transport = self.client.transport
+		if transport is None:
+			return
+		self.p2pFileQueue = Queue()
+		try:
+			peer = P2PPeer(
+				is_offerer=self.client.controller,
+				send_signal=lambda payload: wx.CallAfter(
+					lambda: transport.send(Message.TOON_P2P_SIGNAL, **payload) if self.client.isConnected() else None
+				),
+				on_mode_change=lambda mode: wx.CallAfter(self._on_p2p_mode_change, mode),
+				on_voice_data=lambda data: (v := self.voice) and v.feed_p2p_packet(data),
+				on_file_message=lambda msg: (q := self.p2pFileQueue) and q.put(msg),
+				on_control_message=lambda text: transport.feed_p2p_control(text, origin=self.p2pPeerOrigin),
+				log=log,
+			)
+			self.p2p = peer
+			peer.start()
+			if hasattr(transport, "p2pControlSender"):
+				transport.p2pControlSender = self._send_p2p_control
+		except Exception as e:
+			if p2p_mod._rtc_error is not None:
+				self.p2pUnavailable = True
+				debuglog.dlog("p2p", f"start_failed err={type(e).__name__}: {e} (disabled for session)")
+			else:
+				debuglog.dlog("p2p", f"start_failed err={type(e).__name__}: {e}")
+			log.warning("TH Toon Remote could not start P2P", exc_info=True)
+			self._stop_p2p()
+
+	def _cancel_p2p_fallback(self):
+		timer, self._p2pFallbackTimer = self._p2pFallbackTimer, None
+		if timer is not None:
+			try:
+				timer.Stop()
+			except Exception:
+				pass
+
+	def _schedule_p2p_fallback(self, delay_ms=1500):
+		self._cancel_p2p_fallback()
+		if self.terminated or self.p2pUnavailable or not self.client.controller:
+			return
+		if not getRemoteConfig()["enableP2P"] or not self.client.isConnected():
+			return
+		self._p2pFallbackTimer = wx.CallLater(delay_ms, self._p2p_fallback_start)
+
+	def _p2p_fallback_start(self):
+		self._p2pFallbackTimer = None
+		if self.terminated or self.p2pUnavailable or not self.client.controller:
+			return
+		if self.p2p is None or self.p2p.is_dead:
+			self._maybe_start_p2p()
+
+	def _stop_p2p(self):
+		self._cancel_p2p_fallback()
+		peer, self.p2p = self.p2p, None
+		self.p2pFileQueue = None
+		self.p2pPeerOrigin = None
+		self.connectionMode = "relay"
+		if self.client.transport is not None and hasattr(self.client.transport, "p2pControlSender"):
+			self.client.transport.p2pControlSender = None
+		if peer is not None:
+			peer.close()
+
+	def _on_p2p_signal(self, origin=None, **payload):
+		if self.p2pUnavailable:
+			return
+		peer_origin = origin if isinstance(origin, int) else self.p2pPeerOrigin
+		if peer_origin is not None:
+			self.p2pPeerOrigin = peer_origin
+		if payload.get("kind") == "ready":
+			self._cancel_p2p_fallback()
+			if self.client.controller and getRemoteConfig()["enableP2P"] and self.client.isConnected():
+				if self.p2p is not None and not self.p2p.is_dead and self.p2p.is_file_ready:
+					return
+				self._stop_p2p()
+				if peer_origin is not None:
+					self.p2pPeerOrigin = peer_origin
+				self._maybe_start_p2p()
+			return
+		if payload.get("kind") == "sdp" and payload.get("sdp_type") == "offer" and not self.client.controller:
+			if self.p2p is not None:
+				self._stop_p2p()
+				if peer_origin is not None:
+					self.p2pPeerOrigin = peer_origin
+		if self.p2p is None and getRemoteConfig()["enableP2P"] and self.client.isConnected():
+			self._maybe_start_p2p()
+		if self.p2p is not None:
+			self.p2p.handle_signal(payload)
+
+	def _on_p2p_mode_change(self, mode):
+		prev = self.connectionMode
+		self.connectionMode = mode
+		if not getRemoteConfig()["reportConnectionMode"] or not self.client.isConnected():
+			return
+		if mode == "p2p" and prev != "p2p":
+			delayedMessage(_("Direct connection (P2P) active"))
+		elif mode == "relay" and prev == "p2p":
+			delayedMessage(_("Switched back to server relay"))
+
+	def _announce_connection_status(self):
+		if not self.client.isConnected():
+			ui.message(_("Not connected"))
+		elif self.connectionMode == "p2p":
+			ui.message(_("Connected directly (P2P)"))
+		else:
+			ui.message(_("Connected via server relay"))
+
+	@script(description=_("Announce the current remote connection mode (P2P or server relay)"))
+	def script_connectionStatus(self, gesture):
+		self._announce_connection_status()
+
+	def _copy_debug_log(self):
+		text = debuglog.read_tail(200)
+		if not text:
+			ui.message(_("No debug log has been created yet."))
+			return
+		api.copyToClip(text)
+		ui.message(_("Debug log copied to clipboard."))
+
+	def _joined(self, info):
+		self.peerPrivacy = {}
+		self.announcedPrivacy = None
+		self.micAutoDone = False
+		self.connectionMode = "relay"
+		debuglog.dlog("plugin", f"joined mode={info.mode} privacy={info.privacy} room={info.room[:12]} relay={info.relayUrl}")
+		transport = self.client.transport
+		self.files = Files(
+			transport, self._local_for_file, lambda: self.client.session.connectedClientsCount,
+			self._files_allowed, info.key, self._block_remote_input,
+			relay_url=info.relayUrl, room=info.room,
+			get_p2p=lambda: self.p2p, get_p2p_queue=lambda: self.p2pFileQueue,
+		)
+		self.client.session.registerFileHandlers(self.files)
+		transport.registerInbound(Message.TOON_PRIVACY, self._on_privacy)
+		transport.registerInbound(Message.TOON_P2P_SIGNAL, self._on_p2p_signal)
+		transport.registerInbound(Message.CLIENT_JOINED, self._on_client_joined)
+		transport.registerInbound(Message.CLIENT_LEFT, self._on_peer_left)
+		self._send_privacy()
+		if self.client.controller:
+			if self.client.session.connectedClientsCount > 0:
+				self._schedule_p2p_fallback(1500)
+		else:
+			self._maybe_start_p2p()
+			if self.p2p is not None and getRemoteConfig()["enableP2P"] and self.client.session.connectedClientsCount > 0:
+				transport.send(Message.TOON_P2P_SIGNAL, kind="ready")
+		self._refresh()
+
+	def _lost(self):
+		self._stop_p2p()
+		if self.voice:
+			self.voice.stop()
+			self.voice = None
+		if self.files:
+			self.files.close()
+			self.files = None
+		self.peerPrivacy = {}
+		self.announcedPrivacy = None
+		self.manualMicMute = True
+		self.voicePlaybackMuted = False
+
+	def _no_microphone(self, voice):
+		if self.voice is voice and not self.reportedNoMicrophone:
+			self.reportedNoMicrophone = True
+			delayedMessage(_("No microphone found"))
+
+	def _toggle_connection(self):
+		if self.client.pending:
+			self.client.confirmDisconnect()
+		else:
+			self._connect()
+
+	def _connect(self):
+		if self.terminated:
+			return
+		if self.client.pending:
+			ui.message(_("Already connected") if self.client.isConnected() else _("Connection is already in progress"))
+			return
+		if not self.menuAvailable or self.connectDialog is not None or self.certificateDialog is not None:
+			return
+		with ConnectDialog(gui.mainFrame, self._attempt) as dialog:
+			self.connectDialog = dialog
+			gui.mainFrame.prePopup()
+			try:
+				answer = dialog.ShowModal()
+			finally:
+				self.connectDialog = None
+				self._stop_attempt_timer()
+				gui.mainFrame.postPopup()
+		if answer != wx.ID_OK and self.client.pending and not self.client.joined:
+			# cancelled while the key was being checked
+			self.client.disconnect(silent=True)
+
+	def _attempt(self, mode, key, privacy, done):
+		"""Connect from the Connect dialog; done(None) when joined, done(message) when not (key in use, no server)."""
+		self._stop_attempt_timer()
+
+		def result(error):
+			self._stop_attempt_timer()
+			if error is None:
+				# one more successful connection in this mode (decides which mode is selected next time)
+				cfg = getRemoteConfig()
+				name = "usedMaster" if mode == ConnectionMode.LEADER else "usedSlave"
+				cfg[name] = cfg[name] + 1
+			done(error)
+
+		def timeout():
+			self.attemptTimer = None
+			self.client.disconnect(silent=True)
+			done(_("Unable to connect to the TH Toon Remote server."))
+
+		self.attemptTimer = wx.CallLater(20000, timeout)
+		self.client.connect(mode, key, privacy, onResult=result)
+
+	def _stop_attempt_timer(self):
+		timer = getattr(self, "attemptTimer", None)
+		self.attemptTimer = None
+		if timer is not None:
+			timer.Stop()
+
+	def _certificate_prompt(self, fingerprint):
+		with CertificateDialog(gui.mainFrame, fingerprint) as dialog:
+			self.certificateDialog = dialog
+			gui.mainFrame.prePopup()
+			try:
+				answer = dialog.ShowModal()
+			finally:
+				self.certificateDialog = None
+				gui.mainFrame.postPopup()
+		if answer == wx.ID_YES:
+			getRemoteConfig()["trustedFingerprint"] = fingerprint
+		return answer in (wx.ID_YES, wx.ID_NO)
+
+	def _options(self):
+		gui.mainFrame.popupSettingsDialog(NVDASettingsDialog, ToonRemoteSettingsPanel)
+
+	def _toggle_mic(self):
+		if not self.client.isConnected():
+			ui.message(_("Not connected"))
+			return
+		if not self._mic_allowed():
+			ui.message(_("The microphone is off for this connection."))
+			return
+		if self._by_controller():
+			return
+		self.manualMicMute = not self.manualMicMute
+		self._refresh()
+		self._mic_cue()
+
+	def _mic_cue(self):
+		def cue():
+			if self.manualMicMute:
+				tones.beep(400, 80)
+				ui.message(_("Microphone off"))
+			else:
+				tones.beep(1000, 80)
+				ui.message(_("Microphone on"))
+
+		session = self.client.session
+		# Privacy (user 2026-12-04): on the controlled computer the microphone on/off cue stays here unless
+		# "Allow the controlling computer to hear the microphone turning on and off" is ticked
+		if (
+			session is not None and not self.client.controller
+			and not getRemoteConfig()["micSoundsToController"] and hasattr(session, "localOnly")
+		):
+			session.localOnly(cue)
+		else:
+			cue()
+
+	def _toggle_other_mic(self):
+		if not self.client.isConnected():
+			ui.message(_("Not connected"))
+			return
+		if not self._mic_allowed():
+			ui.message(_("The microphone is off for this connection."))
+			return
+		if self._by_controller():
+			return
+		self.voicePlaybackMuted = not self.voicePlaybackMuted
+		self._refresh()
+		if self.voicePlaybackMuted:
+			ui.message(_("The other computer's microphone muted"))
+		else:
+			ui.message(_("The other computer's microphone unmuted"))
+
+	def _by_controller(self):
+		"""On the controlled computer, True (and says so) when the action was just started by the controller's
+		keys: the microphone, "Mute remote" and accepting files belong to the person at this computer."""
+		if self.client.isConnected() and not self.client.controller and self.client.localMachine.inputFromRemote():
+			log.info("TH Toon Remote refused an action started by the controlling computer")
+			ui.message(_("Only the person at this computer can do this."))
+			return True
+		return False
+
+	def _toggle_mute(self):
+		if self._by_controller():
+			return
+		self.client.toggleMute()
+
+	def _block_remote_input(self, on):
+		self.client.localMachine.blockRemoteInput = on
+
+	def _local_for_file(self):
+		if self.client.sendingKeys:
+			self.client._switchToLocalControl()
+
+	def _send_file(self):
+		if self.files is None or not self.client.isConnected():
+			ui.message(_("Not connected"))
+			return
+		if not self._files_allowed():
+			ui.message(_("File transfer is off for this connection."))
+			return
+		# the controller may not send this computer's files to itself (e.g. through this computer's NVDA menu)
+		if self._by_controller():
+			return
+		self.files.choose()
+
+	@script(description=_("Connect to TH Toon Remote"), gestures=["kb:alt+NVDA+pageUp", "kb:alt+NVDA+r"])
+	def script_connect(self, gesture):
+		wx.CallAfter(self._connect)
+
+	@script(description=_("Disconnect from TH Toon Remote"), gesture="kb:alt+NVDA+pageDown")
+	def script_disconnect(self, gesture):
+		wx.CallAfter(self._disconnect_key)
+
+	def _disconnect_key(self):
+		# In the Connect dialog the disconnect key closes it, like Cancel (also stops a key check in progress)
+		dialog = self.connectDialog
+		if dialog is not None and dialog.IsModal():
+			dialog.checking = False
+			dialog.EndModal(wx.ID_CANCEL)
+			return
+		self.client.confirmDisconnect()
+
+	@script(description=_("Mute or unmute remote audio"), gesture="kb:alt+NVDA+home")
+	def script_muteRemote(self, gesture):
+		self._toggle_mute()
+
+	@script(description=_("Send clipboard"), gesture="kb:alt+NVDA+end")
+	def script_clipboard(self, gesture):
+		self.client.pushClipboard()
+
+	@script(description=_("Send a file"), gesture="kb:alt+NVDA+f")
+	def script_sendFile(self, gesture):
+		wx.CallAfter(self._send_file)
+
+	@script(description=_("Send Control+Alt+Delete"), gesture="kb:alt+NVDA+delete")
+	def script_sendSAS(self, gesture):
+		self.client.sendSAS()
+
+	@script(description=_("Mute or unmute the microphone"), gesture="kb:alt+NVDA+m")
+	def script_muteMicrophone(self, gesture):
+		self._toggle_mic()
+
+	@script(description=_("Mute or unmute the other computer's microphone"), gesture="kb:alt+NVDA+u")
+	def script_muteOtherMicrophone(self, gesture):
+		self._toggle_other_mic()
+
+	@script(description=_("Switch between controlling the local and remote computers"), gesture="kb:alt+NVDA+tab")
+	def script_toggleControl(self, gesture):
+		self.client.toggleRemoteKeyControl(gesture)
+
+	def terminate(self):
+		self.terminated = True
+		self._cancel_p2p_fallback()
+		for dialog in (self.connectDialog, self.certificateDialog):
+			if dialog is not None and dialog.IsModal():
+				dialog.EndModal(wx.ID_CANCEL)
+		if self.menuAvailable:
+			core.postNvdaStartup.unregister(self._startup)
+			NVDASettingsDialog.categoryClasses.remove(ToonRemoteSettingsPanel)
+			settingsChanged.unregister(self._refresh)
+		self.client.terminate()
+		if self.menu is not None:
+			for item, handler in self.menuHandlers:
+				self.tray.Unbind(wx.EVT_MENU, handler=handler, id=item.GetId())
+			self.tray.toolsMenu.DestroyItem(self.submenuItem)
+			self.menu = None
+		super().terminate()
