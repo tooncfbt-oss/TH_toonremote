@@ -6,50 +6,58 @@
 </head>
 <body>
 <h1>TH Toon Remote</h1>
-<p>Use TH Toon Remote to control another computer running NVDA through TH Toon.net. Both computers need the add-on for two-way voice and file transfer. TH Toon Remote needs the 64-bit NVDA 2026.1 or later.</p>
-<h2>Connect and control</h2>
-<p>In the NVDA menu, open Tools, then TH Toon Remote, then Connect. On one computer choose <strong>Control another computer</strong>. On the other choose <strong>Allow this computer to be controlled</strong>. Enter the same key on both computers and choose OK.</p>
-<p>When you choose OK, the dialog stays open for a moment while the key is checked. Each key can be used by only one pair of computers at a time: if another pair is already using it, you hear "This key is already in use. Choose another key." and the focus goes back to Key.</p>
-<p><strong>Connection type</strong> (Alt+T in the Connect dialog) chooses what else the connection may do. Control and the clipboard always work:</p>
+<p><strong>TH Toon Remote</strong> is an NVDA add-on for remote computer control with two-way voice chat, remote system audio (Stereo Mix), clipboard sharing, and large file transfer.</p>
+<p>It uses a hybrid architecture: connections start over the Cloudflare Relay (WSS port 443) and automatically upgrade to direct P2P (<code>libdatachannel</code>) across control, voice, and file channels, falling back to the relay seamlessly if needed.</p>
+<p>Two packages are available and interoperate seamlessly across versions:</p>
 <ul>
-<li><strong>Normal connection</strong>: control only, no microphone and no file transfer (selected first).</li>
-<li><strong>Connection with Both microphone and file transfer</strong>.</li>
-<li><strong>Connection with Microphone only</strong>: microphone, no file transfer.</li>
-<li><strong>Connection with File transfer only</strong>: file transfer, no microphone.</li>
-<li><strong>Connection with old Remote</strong>: control only, to connect with a computer that still uses NVDA's own Remote Access or the NVDA Remote add-on. For this choice the key is sent to the server as it is, like the old Remote does.</li>
+<li><strong>64-bit build:</strong> NVDA 2026.1 or later (tested up to 2026.3)</li>
+<li><strong>32-bit build:</strong> NVDA 2024.1 through 2025.3</li>
 </ul>
-<p>In the Connect dialog, Alt+NVDA+Page Down closes it like Cancel.</p>
-<p>If the two computers choose differently, only what both allow is available, and both hear which kind of connection it is.</p>
-<p>Automatic connection (in Options) is always <strong>control only</strong> (choose Normal connection or Connection with old Remote): no microphone and no file transfer, so a computer left connected all day does not stream its microphone or use the server. Connect from the menu when you need the microphone or files.</p>
-<p>Press Alt+NVDA+Tab on the controller to switch between the two computers. To use TH Toon Remote on the Windows secure desktop, copy NVDA's saved settings to the secure screens using the General settings panel on the controlled computer. If NVDA lists add-ons to copy, select TH Toon Remote. Sending Control+Alt+Delete requires installed NVDA on that computer.</p>
+
+<h2>Connect and control</h2>
+<ol>
+<li>Open the NVDA menu, go to <strong>Tools &gt; TH Toon Remote &gt; Connect...</strong> (or press <code>Alt+NVDA+Page Up</code> or <code>Alt+NVDA+R</code>).</li>
+<li>On the controlling computer choose <strong>Control another computer</strong>; on the target choose <strong>Allow this computer to be controlled</strong>.</li>
+<li>Enter the same key on both computers and choose <strong>OK</strong>.</li>
+</ol>
+<p>Each key can be used by only one pair of computers at a time. Standard connections enable remote control, clipboard sharing, two-way microphone, and file transfer.</p>
+<p>Press <code>Alt+NVDA+Tab</code> on the controller to switch control between your computer and the remote computer. To use TH Toon Remote on the Windows secure desktop, copy NVDA's saved settings to secure screens from General settings on the controlled computer. Sending <code>Control+Alt+Delete</code> requires an installed copy of NVDA on the target computer.</p>
+
 <h2>Keyboard shortcuts</h2>
 <ul>
-<li><strong>Alt+NVDA+Home</strong> mutes or unmutes speech from the other computer.</li>
-<li><strong>Alt+NVDA+End</strong> sends your clipboard text to the other computer.</li>
-<li><strong>Alt+NVDA+Page Up</strong> or <strong>Alt+NVDA+R</strong> opens Connect.</li>
-<li><strong>Alt+NVDA+Page Down</strong> disconnects.</li>
-<li><strong>Alt+NVDA+F</strong> opens Send file.</li>
-<li><strong>Alt+NVDA+Delete</strong> sends Control+Alt+Delete.</li>
-<li><strong>Alt+NVDA+M</strong> mutes or unmutes your microphone.</li>
-<li><strong>Alt+NVDA+U</strong> mutes or unmutes the other computer's microphone here.</li>
-<li><strong>Alt+NVDA+Tab</strong> switches between local and remote control on the controller.</li>
+<li><strong>Alt+NVDA+Page Up</strong> or <strong>Alt+NVDA+R</strong>: Open Connect dialog</li>
+<li><strong>Alt+NVDA+Page Down</strong>: Disconnect</li>
+<li><strong>Alt+NVDA+Tab</strong>: Switch control between local and remote computers</li>
+<li><strong>Alt+NVDA+M</strong>: Mute or unmute your microphone</li>
+<li><strong>Alt+NVDA+U</strong>: Mute or unmute the other computer's microphone locally</li>
+<li><strong>Alt+NVDA+Home</strong>: Mute or unmute remote NVDA speech</li>
+<li><strong>Alt+NVDA+End</strong>: Send clipboard text to the other computer</li>
+<li><strong>Alt+NVDA+F</strong>: Open Send file dialog</li>
+<li><strong>Alt+NVDA+Delete</strong>: Send Control+Alt+Delete</li>
 </ul>
-<h2>Voice and files</h2>
-<p>The microphone is off when you connect; press Alt+NVDA+M to turn it on. It sends sound only while someone speaks (with a moment before and after, so words are not cut); silence and steady background noise such as a fan are not sent, to save the server's bandwidth. The microphone shortcut plays a high beep when unmuting and a low beep when muting. On the controlled computer this beep and message are heard only there, not on the controlling computer.</p>
-<p>Open <strong>Options</strong> in the TH Toon Remote menu (or TH Toon Remote in NVDA's Settings) to change these settings:</p>
+<p>Unbound scripts for <strong>Announce connection mode (P2P / Relay)</strong> and <strong>Toggle remote system audio (Stereo Mix)</strong> are also available in NVDA's Input Gestures dialog.</p>
+
+<h2>Two-way voice and system audio (Stereo Mix)</h2>
+<h3>Two-way microphone</h3>
+<p>The microphone starts muted when you connect; press <code>Alt+NVDA+M</code> to unmute. Audio uses Opus 48 kHz with voice activity detection, and automatically falls back to Pure-Python G.711 u-law on Windows 11 systems where Smart App Control blocks native DLLs.</p>
+<h3>System audio (Stereo Mix) over P2P</h3>
+<p>In <strong>Tools &gt; TH Toon Remote</strong>, the controller can toggle <strong>Listen to system audio (Stereo Mix)</strong> when connected via <strong>P2P</strong> (it is unavailable over the relay and stops automatically if P2P drops).</p>
 <ul>
-<li><strong>Report connection types when connecting</strong> (on by default): says your own connection type, for example "Connected with Normal connection", and the other computer's type when it joins, for example "Target connected with Normal connection, match", or "not match" when the two types differ.</li>
-<li><strong>Allow the controlling computer to hear the microphone turning on and off</strong> (off by default): set on the controlled computer.</li>
-<li><strong>Turn on the microphone when connected</strong> (off by default).</li>
-<li><strong>Control this computer again when the connection drops</strong> (off by default): when it is off and the connection drops while you control the other computer, you stay in control mode; keys go nowhere until the other computer is back, then you control it again straight away. Alt+NVDA+Tab still brings you back to your own computer at any time.</li>
-<li>The disconnect confirmation, and connecting automatically at startup.</li>
+<li><strong>Windows 11 target:</strong> Uses WASAPI Process Loopback excluding the NVDA process, so you hear stereo media, remote NVDA speech, and two-way microphone together without echo.</li>
+<li><strong>Windows 10 target:</strong> Falls back to WASAPI Device Loopback and temporarily mutes remote NVDA speech on the controller to prevent double-talk, restoring your previous mute state when stopped.</li>
 </ul>
-<p>Either computer can send one file at a time, up to 700 MB (one CD). The other computer is asked first; nothing is uploaded unless it accepts. After Yes, the file is sent and received at the same time, and the server deletes it as soon as the last byte has been received. TH Toon Remote checks the downloaded file and saves it in Downloads. If the name already exists, it adds a number to the new file name.</p>
-<p>Files and microphone audio are encrypted end to end (AES-256-GCM) with a key made from the connection key. The TH Toon.net server only passes on or briefly stores data it cannot read, and it never learns the file name. The key itself never leaves the two computers: the servers only get a one-way "room name" made from it. A file is deleted from the server as soon as it is received or declined, or after one hour if nobody fetches it. Use a long key that is hard to guess.</p>
-<p>In the transfer window, press <strong>Space</strong> to hear progress. NVDA reports the progress bar as set in its own progress bar output option (beeps, speech or both), and the status is also read every 10 seconds. Press <strong>Escape</strong> to ask to stop the transfer. A result is announced when the window closes.</p>
-<h2>Updates</h2>
-<p>Each time NVDA starts, TH Toon Remote quietly asks GitHub whether a newer version exists. If there is one, a window shows what is new in that version, with the buttons Update and Not now; choose Update and NVDA shows its usual install question. You can also check at any time with <strong>Check for update</strong> in Options. Only GitHub is asked; nothing about you is sent.</p>
-<h2>License</h2>
-<p>TH Toon Remote incorporates code adapted from NVDA 2025.1 Remote Access by NV Access and contributors. See COPYING for the GNU General Public License version 2.</p>
+
+<h2>File transfer and encryption</h2>
+<p>Either computer can send files up to <strong>5 GB</strong> over P2P (or via relay fallback). The receiver is always asked to confirm before any data is sent. In the transfer window, press <code>Space</code> for progress and <code>Escape</code> to cancel.</p>
+<p>Microphone audio, Stereo Mix system audio, and file contents are encrypted end-to-end with <strong>AES-256-GCM</strong> using separate derived keys (<code>PBKDF2-HMAC-SHA256</code>) from your connection key. The connection key itself is hashed one-way into a room name and never sent in plain text to the relay. Use a long, hard-to-guess key.</p>
+
+<h2>Options, debug log, and updates</h2>
+<p>Open <strong>Options...</strong> in the TH Toon Remote menu to switch between Thai (default) and English, configure auto-connect, and adjust microphone or announcement preferences. Use <strong>Copy debug log</strong> in the menu to copy diagnostic logs from <code>%TEMP%\TH_toonremote_debug.log</code>.</p>
+<p>TH Toon Remote checks for updates automatically via Cloudflare Workers (using separate channels for 64-bit and 32-bit NVDA), or you can click <strong>Check for update</strong> in Options at any time.</p>
+
+<h2>License and source code</h2>
+<p>TH Toon Remote is licensed under <strong>GNU General Public License Version 2 (GPLv2)</strong>, adapted from NVDA 2025.1 Remote Access © 2015–2025 NV Access Limited, Christopher Toth, Tyler Spivey, Babbage B.V., David Sexton and contributors (modifications © 2026 Toon).</p>
+<p>Compiled DLLs in <code>lib/</code> are bundled under NVDA's <em>Non-GPL Components in Plugins and Drivers</em> exception: <code>libdatachannel</code> and <code>libjuice</code> (MPL-2.0), <code>usrsctp</code> (BSD 3-Clause), <code>plog</code> (MIT), <code>Opus</code> (BSD 3-Clause + royalty-free patent grant), <code>OpenSSL 3.6.5</code> (Apache-2.0, 64-bit), and <code>Mbed TLS 3.6.4</code> (used under GPL-2.0-or-later, 32-bit).</p>
+<p>See <code>COPYING</code>, <code>THIRD_PARTY.md</code>, and the source repository at <a href="https://github.com/tooncfbt-oss/TH_toonremote">github.com/tooncfbt-oss/TH_toonremote</a>.</p>
 </body>
 </html>
