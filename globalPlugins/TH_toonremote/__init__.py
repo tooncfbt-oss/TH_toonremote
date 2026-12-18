@@ -36,6 +36,7 @@ from .remote.client import RemoteClient
 from .remote.connectionInfo import ConnectionMode, Privacy
 from .remote.protocol import RemoteMessageType as Message
 from .voice import Voice
+from .media_audio import MEDIA_MAGIC, MediaAudioReceiver, MediaAudioSender
 
 
 class GlobalPlugin(globalPluginHandler.GlobalPlugin):
@@ -46,6 +47,10 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		log.info("TH Toon Remote started")
 		register()
 		self.voice = None
+		self.mediaSender = None
+		self.mediaReceiver = None
+		self.mediaAudioActive = False
+		self._savedManualMuteBeforeMedia = None
 		self.files = None
 		self.p2p = None
 		self.p2pFileQueue = None
@@ -73,7 +78,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		for name in (
 			"script_connect", "script_disconnect", "script_muteRemote", "script_clipboard",
 			"script_sendFile", "script_sendSAS", "script_muteMicrophone", "script_muteOtherMicrophone", "script_toggleControl",
-			"script_connectionStatus",
+			"script_connectionStatus", "script_toggleSystemAudio",
 		):
 			self.client.registerLocalScript(getattr(self, name))
 		self.menuAvailable = not (isRunningOnSecureDesktop() or globalVars.appArgs.secure)
@@ -114,6 +119,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		self.sasItem = self._menu_item(_("Send Control+Alt+Delete"), self.client.sendSAS)
 		self.micItem = self._menu_item(_("Mute microphone"), self._toggle_mic)
 		self.otherMicItem = self._menu_item(_("Mute the other computer's microphone"), self._toggle_other_mic)
+		self.mediaAudioItem = self._menu_item(_("Listen to system audio (Stereo Mix)"), self._toggle_system_audio)
 		self.statusItem = self._menu_item(_("Connection status"), self._announce_connection_status)
 		self.copyLogItem = self._menu_item(_("Copy debug log"), self._copy_debug_log)
 		self.optionsItem = self._menu_item(_("Options..."), self._options)
@@ -153,6 +159,10 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		self.otherMicItem.SetItemLabel(
 			_("Unmute the other computer's microphone") if self.voicePlaybackMuted else _("Mute the other computer's microphone"))
 		self.otherMicItem.Enable(self._mic_allowed())
+		self.mediaAudioItem.SetItemLabel(
+			_("Stop listening to system audio (Stereo Mix)") if self.mediaAudioActive else _("Listen to system audio (Stereo Mix)")
+		)
+		self.mediaAudioItem.Enable(self._media_audio_allowed())
 		self.statusItem.Enable(connected)
 		self.sasItem.Enable(connected and self.client.controller)
 
@@ -317,7 +327,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 					lambda: transport.send(Message.TOON_P2P_SIGNAL, **payload) if self.client.isConnected() else None
 				),
 				on_mode_change=lambda mode: wx.CallAfter(self._on_p2p_mode_change, mode),
-				on_voice_data=lambda data: (v := self.voice) and v.feed_p2p_packet(data),
+				on_voice_data=self._on_p2p_voice_data,
 				on_file_message=lambda msg: (q := self.p2pFileQueue) and q.put(msg),
 				on_control_message=lambda text: transport.feed_p2p_control(text, origin=self.p2pPeerOrigin),
 				log=log,
@@ -360,6 +370,11 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 
 	def _stop_p2p(self):
 		self._cancel_p2p_fallback()
+		was_media = self.mediaAudioActive or self.mediaSender is not None or self.mediaReceiver is not None
+		if was_media:
+			self._stop_system_audio(announce=False)
+			if self.client.controller and self.client.isConnected():
+				delayedMessage(_("System audio listening stopped because P2P connection was lost"))
 		peer, self.p2p = self.p2p, None
 		self.p2pFileQueue = None
 		self.p2pPeerOrigin = None
@@ -398,6 +413,12 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 	def _on_p2p_mode_change(self, mode):
 		prev = self.connectionMode
 		self.connectionMode = mode
+		if mode != "p2p" and (self.mediaAudioActive or self.mediaSender is not None or self.mediaReceiver is not None):
+			was_active = self.mediaAudioActive
+			self._stop_system_audio(announce=False)
+			if was_active and self.client.controller:
+				delayedMessage(_("System audio listening stopped because P2P connection was lost"))
+		self._refresh()
 		if not getRemoteConfig()["reportConnectionMode"] or not self.client.isConnected():
 			return
 		if mode == "p2p" and prev != "p2p":
@@ -441,6 +462,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		self.client.session.registerFileHandlers(self.files)
 		transport.registerInbound(Message.TOON_PRIVACY, self._on_privacy)
 		transport.registerInbound(Message.TOON_P2P_SIGNAL, self._on_p2p_signal)
+		transport.registerInbound(Message.TOON_MEDIA_AUDIO, self._on_media_audio_msg)
 		transport.registerInbound(Message.CLIENT_JOINED, self._on_client_joined)
 		transport.registerInbound(Message.CLIENT_LEFT, self._on_peer_left)
 		self._send_privacy()
@@ -454,6 +476,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		self._refresh()
 
 	def _lost(self):
+		self._stop_system_audio(announce=False)
 		self._stop_p2p()
 		if self.voice:
 			self.voice.stop()
@@ -668,8 +691,124 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 	def script_toggleControl(self, gesture):
 		self.client.toggleRemoteKeyControl(gesture)
 
+	def _on_p2p_voice_data(self, data):
+		if data[:4] == MEDIA_MAGIC:
+			if self.mediaReceiver is not None:
+				self.mediaReceiver.feed_packet(data)
+			return
+		if self.voice is not None:
+			self.voice.feed_p2p_packet(data)
+
+	def _media_audio_allowed(self):
+		return (
+			self.client.isConnected()
+			and self.client.controller
+			and self.connectionMode == "p2p"
+			and self.p2p is not None
+			and self.p2p.is_voice_ready
+		)
+
+	def _toggle_system_audio(self):
+		if not self._media_audio_allowed():
+			ui.message(_("System audio listening is only available when connected via P2P as controller"))
+			return
+		transport = getattr(self.client, "transport", None)
+		if transport is None:
+			return
+		if self.mediaAudioActive:
+			transport.send(Message.TOON_MEDIA_AUDIO, action="stop")
+			self._stop_system_audio(announce=True)
+		else:
+			transport.send(Message.TOON_MEDIA_AUDIO, action="start")
+
+	def _stop_system_audio(self, announce=False):
+		if self.mediaSender is not None:
+			self.mediaSender.stop()
+			self.mediaSender = None
+		if self.mediaReceiver is not None:
+			self.mediaReceiver.stop()
+			self.mediaReceiver = None
+		was_active = self.mediaAudioActive
+		self.mediaAudioActive = False
+		if self._savedManualMuteBeforeMedia is not None:
+			self.client.manualMute = self._savedManualMuteBeforeMedia
+			self._savedManualMuteBeforeMedia = None
+		if announce and was_active:
+			ui.message(_("System audio listening stopped"))
+		self._refresh()
+
+	def _on_media_audio_msg(self, action=None, mode=None, error=None, **kwargs):
+		transport = getattr(self.client, "transport", None)
+		if action == "start":
+			if self.client.controller or self.connectionMode != "p2p" or self.p2p is None or not self.p2p.is_voice_ready:
+				if transport is not None:
+					transport.send(Message.TOON_MEDIA_AUDIO, action="error", error="P2P not active")
+				return
+			if self.mediaSender is not None:
+				self.mediaSender.stop()
+				self.mediaSender = None
+			sender = None
+
+			def _on_started(capture_mode):
+				if sender is not self.mediaSender:
+					return
+				tr = getattr(self.client, "transport", None)
+				if tr is not None and self.client.isConnected():
+					tr.send(Message.TOON_MEDIA_AUDIO, action="started", mode=capture_mode)
+
+			def _on_error(err_msg):
+				if sender is not self.mediaSender:
+					return
+				self.mediaSender = None
+				tr = getattr(self.client, "transport", None)
+				if tr is not None and self.client.isConnected():
+					tr.send(Message.TOON_MEDIA_AUDIO, action="error", error=err_msg)
+
+			sender = MediaAudioSender(
+				self.client.info.key,
+				p2p_send=lambda pkt: self.p2p.send_voice(pkt) if self.p2p is not None else False,
+				log=log,
+				on_started=lambda m: wx.CallAfter(_on_started, m),
+				on_error=lambda e: wx.CallAfter(_on_error, e),
+			)
+			self.mediaSender = sender
+			sender.start()
+		elif action == "stop":
+			if self.mediaSender is not None:
+				self.mediaSender.stop()
+				self.mediaSender = None
+			if transport is not None:
+				transport.send(Message.TOON_MEDIA_AUDIO, action="stopped")
+		elif action == "started":
+			if not self.client.controller or self.connectionMode != "p2p":
+				return
+			if self.mediaReceiver is not None:
+				self.mediaReceiver.stop()
+			receiver = MediaAudioReceiver(self.client.info.key, log=log)
+			receiver.start()
+			self.mediaReceiver = receiver
+			self.mediaAudioActive = True
+			if mode == "device":
+				if self._savedManualMuteBeforeMedia is None:
+					self._savedManualMuteBeforeMedia = self.client.manualMute
+				self.client.manualMute = True
+				ui.message(_("Remote computer is using Windows 10 device loopback; remote NVDA speech has been muted temporarily"))
+			else:
+				ui.message(_("System audio listening started"))
+			self._refresh()
+		elif action == "stopped":
+			self._stop_system_audio(announce=True)
+		elif action == "error":
+			self._stop_system_audio(announce=False)
+			ui.message(_("Failed to start system audio: {error}").format(error=error or "unknown"))
+
+	@script(description=_("Toggle listening to remote system audio (Stereo Mix)"))
+	def script_toggleSystemAudio(self, gesture):
+		self._toggle_system_audio()
+
 	def terminate(self):
 		self.terminated = True
+		self._stop_system_audio(announce=False)
 		self._cancel_p2p_fallback()
 		for dialog in (self.connectDialog, self.certificateDialog):
 			if dialog is not None and dialog.IsModal():

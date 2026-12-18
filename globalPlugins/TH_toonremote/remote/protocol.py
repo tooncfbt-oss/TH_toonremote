@@ -51,3 +51,4 @@ class RemoteMessageType(StrEnum):
 	TOON_FILE_READY = "toon_file_ready"
 	TOON_PRIVACY = "toon_privacy"
 	TOON_P2P_SIGNAL = "toon_p2p_signal"
+	TOON_MEDIA_AUDIO = "toon_media_audio"
