@@ -153,6 +153,7 @@ class P2PPeer:
 		on_voice_data: Callable[[bytes], None],
 		on_file_message: Callable[[bytes | str], None],
 		on_control_message: Callable[[str], None] | None = None,
+		on_voice_ready_change: Callable[[bool], None] | None = None,
 		log=None,
 		ice_servers: list[str] | None = None,
 	) -> None:
@@ -162,6 +163,7 @@ class P2PPeer:
 		self._on_voice_data = on_voice_data
 		self._on_file_message = on_file_message
 		self._on_control_message = on_control_message
+		self._on_voice_ready_change = on_voice_ready_change
 		self._log = log
 		self._ice_servers = DEFAULT_ICE_SERVERS if ice_servers is None else ice_servers
 
@@ -261,6 +263,7 @@ class P2PPeer:
 		def on_open(_id, _ptr):
 			notify = False
 			send_ctrl_ready = False
+			voice_opened = False
 			with self._lock:
 				if self._closed:
 					return
@@ -274,6 +277,7 @@ class P2PPeer:
 					self._file_open = True
 				elif label == "voice":
 					self._voice_open = True
+					voice_opened = True
 				elif label == "control":
 					self._control_open = True
 					send_ctrl_ready = True
@@ -286,13 +290,18 @@ class P2PPeer:
 				self._lib.rtcSendMessage(dc, buf, -1)
 			if notify:
 				self._on_mode_change("p2p")
+			if voice_opened and self._on_voice_ready_change is not None:
+				self._on_voice_ready_change(True)
 
 		def on_closed(_id, _ptr):
 			notify = False
+			voice_closed = False
 			with self._lock:
 				if label == "file":
 					self._file_open = False
 				elif label == "voice":
+					if self._voice_open:
+						voice_closed = True
 					self._voice_open = False
 				elif label == "control":
 					self._control_open = False
@@ -300,6 +309,8 @@ class P2PPeer:
 				if self._active and not self._file_open and not self._voice_open and not self._control_open:
 					self._active = False
 					notify = True
+			if voice_closed and not self._closed and self._on_voice_ready_change is not None:
+				self._on_voice_ready_change(False)
 			if notify and not self._closed:
 				dlog("p2p", f"dc_close label={label}")
 				self._on_mode_change("relay")

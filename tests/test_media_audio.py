@@ -170,6 +170,86 @@ class MediaAudioTests(unittest.TestCase):
 		finally:
 			enc.close()
 
+	def test_completion_handler_pinning_and_release(self):
+		h = ma._CompletionHandlerCOM(lambda _op: None)
+		self.assertIn(h, ma._ACTIVE_HANDLERS)
+		h.release_initial_ref()
+		self.assertNotIn(h, ma._ACTIVE_HANDLERS)
+
+	def test_force_ulaw_codec_negotiation(self):
+		enc = ma.SwitchableStereoEncoder(force_ulaw=True)
+		try:
+			codec_id, pkt = enc.encode(_sine_stereo_48k(440.0))
+			self.assertEqual(codec_id, ma.CODEC_ULAW)
+			self.assertTrue(pkt.startswith(ma.ULAW_MAGIC))
+		finally:
+			enc.close()
+
+	def test_pcm_converter_32bit_int(self):
+		conv = ma.PcmTo48kStereo(48000, 2, 32, False)
+		arr = array("i", [10000 << 16, -10000 << 16] * ma.FRAME_SAMPLES)
+		if sys.byteorder != "little":
+			arr.byteswap()
+		frames = conv.convert(arr.tobytes())
+		self.assertEqual(len(frames), 1)
+		out = array("h")
+		out.frombytes(frames[0])
+		self.assertEqual(out[0], 10000)
+		self.assertEqual(out[1], -10000)
+
+	def test_p2p_voice_ready_change_callback(self):
+		import p2p
+		ready_a, ready_b = [], []
+		pa = pb = None
+
+		def sig_a(payload):
+			if pb is not None:
+				pb.handle_signal(payload)
+
+		def sig_b(payload):
+			if pa is not None:
+				pa.handle_signal(payload)
+
+		# Use a Queue so signaling happens off the libdatachannel callback thread (matching real usage)
+		import queue, threading
+		qa, qb = queue.Queue(), queue.Queue()
+		stop_q = threading.Event()
+
+		def pump(q, target_fn):
+			while not stop_q.is_set():
+				try:
+					item = q.get(timeout=0.05)
+					target_fn(item)
+				except queue.Empty:
+					pass
+
+		pa = p2p.P2PPeer(
+			is_offerer=True, send_signal=lambda p: qb.put(p), on_mode_change=lambda _m: None,
+			on_voice_data=lambda _d: None, on_file_message=lambda _m: None,
+			on_voice_ready_change=lambda r: ready_a.append(r), ice_servers=[],
+		)
+		pb = p2p.P2PPeer(
+			is_offerer=False, send_signal=lambda p: qa.put(p), on_mode_change=lambda _m: None,
+			on_voice_data=lambda _d: None, on_file_message=lambda _m: None,
+			on_voice_ready_change=lambda r: ready_b.append(r), ice_servers=[],
+		)
+		ta = threading.Thread(target=pump, args=(qa, pa.handle_signal), daemon=True)
+		tb = threading.Thread(target=pump, args=(qb, pb.handle_signal), daemon=True)
+		ta.start()
+		tb.start()
+		try:
+			pb.start()
+			pa.start()
+			deadline = time.monotonic() + 5.0
+			while (True not in ready_a or True not in ready_b) and time.monotonic() < deadline:
+				time.sleep(0.02)
+			self.assertIn(True, ready_a)
+			self.assertIn(True, ready_b)
+		finally:
+			stop_q.set()
+			pa.close()
+			pb.close()
+
 
 if __name__ == "__main__":
 	unittest.main()

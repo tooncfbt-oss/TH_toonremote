@@ -199,16 +199,17 @@ class StereoUlawDecoder:
 
 
 class SwitchableStereoEncoder:
-	"""Uses StereoOpusEncoder when opus.dll is available, else StereoUlawEncoder."""
+	"""Uses StereoOpusEncoder when opus.dll is available and allowed, else StereoUlawEncoder."""
 
-	def __init__(self, log=None):
+	def __init__(self, log=None, *, force_ulaw: bool = False):
 		self._opus = None
 		self._ulaw = StereoUlawEncoder()
-		try:
-			self._opus = StereoOpusEncoder()
-		except Exception as exc:
-			if log is not None:
-				log.warning("TH Toon Remote stereo opus.dll unavailable, using u-law fallback: %s", exc)
+		if not force_ulaw:
+			try:
+				self._opus = StereoOpusEncoder()
+			except Exception as exc:
+				if log is not None:
+					log.warning("TH Toon Remote stereo opus.dll unavailable, using u-law fallback: %s", exc)
 
 	@property
 	def codec_id(self) -> int:
@@ -223,6 +224,14 @@ class SwitchableStereoEncoder:
 		if self._opus is not None:
 			self._opus.close()
 			self._opus = None
+
+
+def is_opus_available() -> bool:
+	try:
+		_opus_lib()
+		return True
+	except Exception:
+		return False
 
 
 class UniversalStereoDecoder:
@@ -326,6 +335,30 @@ class PcmTo48kStereo:
 					c = vals[2] * 0.7071
 					out.append(self._clamp16(vals[0] + c))
 					out.append(self._clamp16(vals[1] + c))
+			return out
+
+		if self.bits_per_sample == 32:
+			ints32 = array("i")
+			ints32.frombytes(raw)
+			if sys.byteorder != "little":
+				ints32.byteswap()
+			n_frames = len(ints32) // ch
+			out = array("h")
+			if ch == 1:
+				for i in range(n_frames):
+					s = ints32[i] >> 16
+					out.append(s)
+					out.append(s)
+			elif ch == 2:
+				for i in range(0, n_frames * 2, 2):
+					out.append(ints32[i] >> 16)
+					out.append(ints32[i + 1] >> 16)
+			else:
+				for f in range(n_frames):
+					base = f * ch
+					c = (ints32[base + 2] >> 16) * 0.7071 if ch >= 3 else 0.0
+					out.append(self._clamp16((ints32[base] >> 16) + c))
+					out.append(self._clamp16((ints32[base + 1] >> 16) + c))
 			return out
 
 		# 16-bit signed PCM
@@ -586,12 +619,18 @@ def _com_release(ptr: ct.c_void_p | None) -> None:
 			pass
 
 
+_HANDLER_LOCK = threading.Lock()
+_ACTIVE_HANDLERS: set["_CompletionHandlerCOM"] = set()
+
+
 class _CompletionHandlerCOM:
 	"""Minimal COM object implementing IActivateAudioInterfaceCompletionHandler + IAgileObject."""
 
 	def __init__(self, on_complete):
 		self._refcount = 1
 		self._on_complete = on_complete
+		with _HANDLER_LOCK:
+			_ACTIVE_HANDLERS.add(self)
 
 		qi_proto = ct.WINFUNCTYPE(ct.c_long, ct.c_void_p, ct.POINTER(_GUID), ct.POINTER(ct.c_void_p))
 		addref_proto = ct.WINFUNCTYPE(wt.ULONG, ct.c_void_p)
@@ -608,18 +647,24 @@ class _CompletionHandlerCOM:
 				or guid.equals(_IID_IActivateAudioInterfaceCompletionHandler)
 			):
 				ppv[0] = this
-				self._refcount += 1
+				with _HANDLER_LOCK:
+					self._refcount += 1
 				return 0  # S_OK
 			ppv[0] = None
 			return -2147467262  # E_NOINTERFACE
 
 		def _addref(_this):
-			self._refcount += 1
-			return self._refcount
+			with _HANDLER_LOCK:
+				self._refcount += 1
+				return self._refcount
 
 		def _release(_this):
-			self._refcount -= 1
-			return self._refcount
+			with _HANDLER_LOCK:
+				self._refcount -= 1
+				rc = self._refcount
+				if rc <= 0:
+					_ACTIVE_HANDLERS.discard(self)
+				return max(0, rc)
 
 		def _completed(_this, operation_ptr):
 			try:
@@ -639,6 +684,12 @@ class _CompletionHandlerCOM:
 		self._obj = ct.c_void_p(ct.addressof(self._vtable))
 		self.ptr = ct.c_void_p(ct.addressof(self._obj))
 
+	def release_initial_ref(self) -> None:
+		with _HANDLER_LOCK:
+			self._refcount -= 1
+			if self._refcount <= 0:
+				_ACTIVE_HANDLERS.discard(self)
+
 
 class WasapiLoopbackCapture:
 	"""Worker-thread-only WASAPI capture supporting Win11 Process Loopback (exclude NVDA) and Win10 Device Loopback."""
@@ -650,6 +701,12 @@ class WasapiLoopbackCapture:
 		self.converter: PcmTo48kStereo | None = None
 		self._com_init = False
 		self._ole32 = ct.WinDLL("ole32")
+		self._ole32.CoInitializeEx.argtypes = (ct.c_void_p, wt.DWORD)
+		self._ole32.CoInitializeEx.restype = ct.c_long
+		self._ole32.CoUninitialize.argtypes = ()
+		self._ole32.CoUninitialize.restype = None
+		self._ole32.CoTaskMemFree.argtypes = (ct.c_void_p,)
+		self._ole32.CoTaskMemFree.restype = None
 		self._enumerator = ct.c_void_p()
 		self._device = ct.c_void_p()
 		self._audio_client = ct.c_void_p()
@@ -701,6 +758,8 @@ class WasapiLoopbackCapture:
 		prop.pBlobData = ct.addressof(params)
 
 		done_event = threading.Event()
+		state_lock = threading.Lock()
+		timed_out = False
 		result_holder: dict[str, object] = {}
 
 		def on_complete(op_ptr):
@@ -711,28 +770,36 @@ class WasapiLoopbackCapture:
 				# IActivateAudioInterfaceAsyncOperation::GetActivateResult (vtable index 3)
 				get_res = _com_vtable_fn(op, 3, ct.c_long, ct.POINTER(ct.c_long), ct.POINTER(ct.c_void_p))
 				hr_call = get_res(op, ct.byref(hr_activate), ct.byref(unk))
-				result_holder["hr_call"] = hr_call
-				result_holder["hr_activate"] = hr_activate.value
-				result_holder["unk"] = unk
+				with state_lock:
+					if timed_out:
+						_com_release(unk)
+						return
+					result_holder["hr_call"] = hr_call
+					result_holder["hr_activate"] = hr_activate.value
+					result_holder["unk"] = unk
 			except Exception as exc:
-				result_holder["exc"] = exc
+				with state_lock:
+					if not timed_out:
+						result_holder["exc"] = exc
 			finally:
 				done_event.set()
 
 		handler = _CompletionHandlerCOM(on_complete)
 		async_op = ct.c_void_p()
-		hr = activate_async(
-			"VAD\\Process_Loopback",
-			ct.byref(_IID_IAudioClient),
-			ct.byref(prop),
-			handler.ptr,
-			ct.byref(async_op),
-		)
-		if hr < 0:
-			raise OSError(f"ActivateAudioInterfaceAsync failed (0x{hr & 0xFFFFFFFF:08X})")
-
 		try:
+			hr = activate_async(
+				"VAD\\Process_Loopback",
+				ct.byref(_IID_IAudioClient),
+				ct.byref(prop),
+				handler.ptr,
+				ct.byref(async_op),
+			)
+			if hr < 0:
+				raise OSError(f"ActivateAudioInterfaceAsync failed (0x{hr & 0xFFFFFFFF:08X})")
+
 			if not done_event.wait(3.0):
+				with state_lock:
+					timed_out = True
 				raise TimeoutError("ActivateAudioInterfaceAsync timed out")
 			if "exc" in result_holder:
 				raise result_holder["exc"]  # type: ignore[misc]
@@ -750,6 +817,7 @@ class WasapiLoopbackCapture:
 				_com_release(unk)
 		finally:
 			_com_release(async_op)
+			handler.release_initial_ref()
 
 		# Process loopback does NOT support GetMixFormat(); pass explicit 48 kHz 16-bit stereo format
 		wfx = _WAVEFORMATEX(1, CHANNELS, SAMPLE_RATE, SAMPLE_RATE * CHANNELS * 2, CHANNELS * 2, 16, 0)
@@ -918,10 +986,11 @@ class WasapiLoopbackCapture:
 class MediaAudioSender:
 	"""Captures system audio on a worker thread, encodes stereo Opus/u-law, seals with E2EE, and sends over P2P."""
 
-	def __init__(self, key: str, p2p_send, log=None, *, on_started=None, on_stopped=None, on_error=None):
+	def __init__(self, key: str, p2p_send, log=None, *, allow_opus: bool = True, on_started=None, on_stopped=None, on_error=None):
 		self.key = key
 		self.p2p_send = p2p_send
 		self.log = log
+		self.allow_opus = allow_opus
 		self.on_started = on_started
 		self.on_stopped = on_stopped
 		self.on_error = on_error
@@ -939,20 +1008,22 @@ class MediaAudioSender:
 
 	def stop(self) -> None:
 		self._stop.set()
-		t, self._thread = self._thread, None
-		if t is not None and t.is_alive() and threading.current_thread() is not t:
-			t.join(timeout=1.5)
+		self._thread = None
 
 	def _run(self) -> None:
 		winmm = ct.WinDLL("winmm")
-		winmm.timeBeginPeriod(1)
+		winmm.timeBeginPeriod.argtypes = (wt.UINT,)
+		winmm.timeBeginPeriod.restype = wt.UINT
+		winmm.timeEndPeriod.argtypes = (wt.UINT,)
+		winmm.timeEndPeriod.restype = wt.UINT
+		timer_set = winmm.timeBeginPeriod(1) == 0
 		capture: WasapiLoopbackCapture | None = None
 		encoder: SwitchableStereoEncoder | None = None
 		try:
 			cipher = MediaCipher(self.key)
 			capture = WasapiLoopbackCapture(allow_process_loopback=True, log=self.log)
 			mode = capture.start()
-			encoder = SwitchableStereoEncoder(log=self.log)
+			encoder = SwitchableStereoEncoder(log=self.log, force_ulaw=not self.allow_opus)
 			dlog("media", f"sender_started mode={mode} codec={encoder.codec_id}")
 			if self.on_started is not None:
 				self.on_started(mode)
@@ -968,8 +1039,8 @@ class MediaAudioSender:
 					codec_id, encoded = encoder.encode(pcm)
 					self.seq += 1
 					pkt = cipher.seal(self.seq, codec_id, encoded)
-					self.p2p_send(pkt)
-					self.tx_count += 1
+					if self.p2p_send(pkt):
+						self.tx_count += 1
 		except Exception as exc:
 			dlog("media", f"sender_error {type(exc).__name__}: {exc}")
 			if self.log is not None:
@@ -984,19 +1055,21 @@ class MediaAudioSender:
 				encoder.close()
 			if capture is not None:
 				capture.close()
-			try:
-				winmm.timeEndPeriod(1)
-			except Exception:
-				pass
+			if timer_set:
+				try:
+					winmm.timeEndPeriod(1)
+				except Exception:
+					pass
 			dlog("media", f"sender_stopped tx={self.tx_count}")
 
 
 class MediaAudioReceiver:
 	"""Buffers incoming MED1 packets from P2P thread and plays stereo PCM on a worker thread."""
 
-	def __init__(self, key: str, log=None):
+	def __init__(self, key: str, log=None, *, on_error=None):
 		self.key = key
 		self.log = log
+		self.on_error = on_error
 		self._stop = threading.Event()
 		self._thread: threading.Thread | None = None
 		self._jitter = JitterBuffer(start_frames=2, max_frames=8)
@@ -1013,9 +1086,7 @@ class MediaAudioReceiver:
 
 	def stop(self) -> None:
 		self._stop.set()
-		t, self._thread = self._thread, None
-		if t is not None and t.is_alive() and threading.current_thread() is not t:
-			t.join(timeout=1.5)
+		self._thread = None
 
 	def feed_packet(self, data: bytes) -> None:
 		cipher = self._cipher
@@ -1031,9 +1102,15 @@ class MediaAudioReceiver:
 
 	def _run(self) -> None:
 		winmm = ct.WinDLL("winmm")
-		winmm.timeBeginPeriod(1)
+		winmm.timeBeginPeriod.argtypes = (wt.UINT,)
+		winmm.timeBeginPeriod.restype = wt.UINT
+		winmm.timeEndPeriod.argtypes = (wt.UINT,)
+		winmm.timeEndPeriod.restype = wt.UINT
+		timer_set = winmm.timeBeginPeriod(1) == 0
 		wave_out: _StereoWaveOut | None = None
 		decoder: UniversalStereoDecoder | None = None
+		last_codec_id: int | None = None
+		conceal_streak = 0
 		try:
 			self._cipher = MediaCipher(self.key)
 			decoder = UniversalStereoDecoder(log=self.log)
@@ -1045,25 +1122,35 @@ class MediaAudioReceiver:
 					with self._jitter_lock:
 						item = self._jitter.pop()
 					if item is None:
+						if last_codec_id is not None and wave_out.queued() <= 1 and conceal_streak < 2:
+							pcm = decoder.conceal(last_codec_id)
+							wave_out.play(pcm)
+							conceal_streak += 1
+							played = True
 						break
+					conceal_streak = 0
 					codec_id, payload = item
+					last_codec_id = codec_id
 					pcm = decoder.decode(codec_id, payload)
 					wave_out.play(pcm)
 					played = True
 				if not played:
 					self._stop.wait(0.005)
-		except Exception:
-			dlog("media", "receiver_error")
+		except Exception as exc:
+			dlog("media", f"receiver_error {type(exc).__name__}: {exc}")
 			if self.log is not None:
 				self.log.warning("TH Toon Remote media receiver error", exc_info=True)
+			if not self._stop.is_set() and self.on_error is not None:
+				self.on_error(str(exc))
 		finally:
 			self._cipher = None
 			if decoder is not None:
 				decoder.close()
 			if wave_out is not None:
 				wave_out.close()
-			try:
-				winmm.timeEndPeriod(1)
-			except Exception:
-				pass
+			if timer_set:
+				try:
+					winmm.timeEndPeriod(1)
+				except Exception:
+					pass
 			dlog("media", f"receiver_stopped rx={self.rx_count}")

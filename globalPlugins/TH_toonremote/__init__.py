@@ -36,7 +36,7 @@ from .remote.client import RemoteClient
 from .remote.connectionInfo import ConnectionMode, Privacy
 from .remote.protocol import RemoteMessageType as Message
 from .voice import Voice
-from .media_audio import MEDIA_MAGIC, MediaAudioReceiver, MediaAudioSender
+from .media_audio import MEDIA_MAGIC, MediaAudioReceiver, MediaAudioSender, is_opus_available
 
 
 class GlobalPlugin(globalPluginHandler.GlobalPlugin):
@@ -50,6 +50,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		self.mediaSender = None
 		self.mediaReceiver = None
 		self.mediaAudioActive = False
+		self.mediaAudioPending = False
 		self._savedManualMuteBeforeMedia = None
 		self.files = None
 		self.p2p = None
@@ -330,6 +331,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 				on_voice_data=self._on_p2p_voice_data,
 				on_file_message=lambda msg: (q := self.p2pFileQueue) and q.put(msg),
 				on_control_message=lambda text: transport.feed_p2p_control(text, origin=self.p2pPeerOrigin),
+				on_voice_ready_change=lambda ready: wx.CallAfter(self._on_p2p_voice_ready_change, ready),
 				log=log,
 			)
 			self.p2p = peer
@@ -383,6 +385,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			self.client.transport.p2pControlSender = None
 		if peer is not None:
 			peer.close()
+		self._refresh()
 
 	def _on_p2p_signal(self, origin=None, **payload):
 		if self.p2pUnavailable:
@@ -409,6 +412,14 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			self._maybe_start_p2p()
 		if self.p2p is not None:
 			self.p2p.handle_signal(payload)
+
+	def _on_p2p_voice_ready_change(self, ready):
+		if not ready and (self.mediaAudioActive or self.mediaAudioPending or self.mediaSender is not None or self.mediaReceiver is not None):
+			was_active = self.mediaAudioActive or self.mediaAudioPending
+			self._stop_system_audio(announce=False)
+			if was_active and self.client.controller and self.client.isConnected():
+				delayedMessage(_("System audio listening stopped because P2P connection was lost"))
+		self._refresh()
 
 	def _on_p2p_mode_change(self, mode):
 		prev = self.connectionMode
@@ -625,6 +636,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 	def _toggle_mute(self):
 		if self._by_controller():
 			return
+		self._savedManualMuteBeforeMedia = None
 		self.client.toggleMute()
 
 	def _block_remote_input(self, on):
@@ -693,16 +705,19 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 
 	def _on_p2p_voice_data(self, data):
 		if data[:4] == MEDIA_MAGIC:
-			if self.mediaReceiver is not None:
-				self.mediaReceiver.feed_packet(data)
+			r = self.mediaReceiver
+			if r is not None:
+				r.feed_packet(data)
 			return
-		if self.voice is not None:
-			self.voice.feed_p2p_packet(data)
+		v = self.voice
+		if v is not None:
+			v.feed_p2p_packet(data)
 
 	def _media_audio_allowed(self):
 		return (
 			self.client.isConnected()
 			and self.client.controller
+			and self._mic_allowed()
 			and self.connectionMode == "p2p"
 			and self.p2p is not None
 			and self.p2p.is_voice_ready
@@ -715,11 +730,15 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		transport = getattr(self.client, "transport", None)
 		if transport is None:
 			return
+		if self.mediaAudioPending:
+			return
 		if self.mediaAudioActive:
 			transport.send(Message.TOON_MEDIA_AUDIO, action="stop")
 			self._stop_system_audio(announce=True)
 		else:
-			transport.send(Message.TOON_MEDIA_AUDIO, action="start")
+			self.mediaAudioPending = True
+			self._refresh()
+			transport.send(Message.TOON_MEDIA_AUDIO, action="start", opus=is_opus_available())
 
 	def _stop_system_audio(self, announce=False):
 		if self.mediaSender is not None:
@@ -730,6 +749,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			self.mediaReceiver = None
 		was_active = self.mediaAudioActive
 		self.mediaAudioActive = False
+		self.mediaAudioPending = False
 		if self._savedManualMuteBeforeMedia is not None:
 			self.client.manualMute = self._savedManualMuteBeforeMedia
 			self._savedManualMuteBeforeMedia = None
@@ -737,10 +757,19 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			ui.message(_("System audio listening stopped"))
 		self._refresh()
 
-	def _on_media_audio_msg(self, action=None, mode=None, error=None, **kwargs):
+	def _on_media_receiver_error(self, receiver, err_msg):
+		if receiver is not self.mediaReceiver:
+			return
+		transport = getattr(self.client, "transport", None)
+		if transport is not None and self.client.isConnected():
+			transport.send(Message.TOON_MEDIA_AUDIO, action="stop")
+		self._stop_system_audio(announce=False)
+		ui.message(_("Failed to start system audio: {error}").format(error=err_msg or "unknown"))
+
+	def _on_media_audio_msg(self, action=None, mode=None, error=None, opus=True, **kwargs):
 		transport = getattr(self.client, "transport", None)
 		if action == "start":
-			if self.client.controller or self.connectionMode != "p2p" or self.p2p is None or not self.p2p.is_voice_ready:
+			if self.client.controller or not self._mic_allowed() or self.connectionMode != "p2p" or self.p2p is None or not self.p2p.is_voice_ready:
 				if transport is not None:
 					transport.send(Message.TOON_MEDIA_AUDIO, action="error", error="P2P not active")
 				return
@@ -766,8 +795,9 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 
 			sender = MediaAudioSender(
 				self.client.info.key,
-				p2p_send=lambda pkt: self.p2p.send_voice(pkt) if self.p2p is not None else False,
+				p2p_send=lambda pkt: (p := self.p2p) is not None and p.send_voice(pkt),
 				log=log,
+				allow_opus=bool(opus),
 				on_started=lambda m: wx.CallAfter(_on_started, m),
 				on_error=lambda e: wx.CallAfter(_on_error, e),
 			)
@@ -780,11 +810,17 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			if transport is not None:
 				transport.send(Message.TOON_MEDIA_AUDIO, action="stopped")
 		elif action == "started":
+			self.mediaAudioPending = False
 			if not self.client.controller or self.connectionMode != "p2p":
 				return
 			if self.mediaReceiver is not None:
 				self.mediaReceiver.stop()
-			receiver = MediaAudioReceiver(self.client.info.key, log=log)
+			receiver = None
+			receiver = MediaAudioReceiver(
+				self.client.info.key,
+				log=log,
+				on_error=lambda err: wx.CallAfter(self._on_media_receiver_error, receiver, err),
+			)
 			receiver.start()
 			self.mediaReceiver = receiver
 			self.mediaAudioActive = True
@@ -794,6 +830,9 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 				self.client.manualMute = True
 				ui.message(_("Remote computer is using Windows 10 device loopback; remote NVDA speech has been muted temporarily"))
 			else:
+				if self._savedManualMuteBeforeMedia is not None:
+					self.client.manualMute = self._savedManualMuteBeforeMedia
+					self._savedManualMuteBeforeMedia = None
 				ui.message(_("System audio listening started"))
 			self._refresh()
 		elif action == "stopped":
