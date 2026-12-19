@@ -455,15 +455,23 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 	def _copy_debug_log(self):
 		text = debuglog.read_tail(200)
 		if not text:
-			ui.message(_("No debug log has been created yet."))
+			gui.messageBox(
+				_("No debug log has been created yet."),
+				_("Copy debug log"),
+				wx.OK | wx.ICON_INFORMATION,
+			)
 			return
 		api.copyToClip(text)
-		ui.message(_("Debug log copied to clipboard."))
+		delayedMessage(_("Debug log copied to clipboard."))
 
 	def _send_debug_log(self):
 		text = debuglog.read_tail(300)
 		if not text:
-			ui.message(_("No debug log has been created yet."))
+			gui.messageBox(
+				_("No debug log has been created yet."),
+				_("Send diagnostic log"),
+				wx.OK | wx.ICON_INFORMATION,
+			)
 			return
 		answer = gui.messageBox(
 			_(
@@ -476,11 +484,11 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		)
 		if answer != wx.YES:
 			return
-		ui.message(_("Sending diagnostic log to developer..."))
+		delayedMessage(_("Sending diagnostic log to developer..."))
 
 		def _done(ok):
 			wx.CallAfter(
-				ui.message,
+				delayedMessage,
 				_("Diagnostic log sent to developer. Thank you!")
 				if ok
 				else _("Failed to send diagnostic log. Please check your internet connection."),
