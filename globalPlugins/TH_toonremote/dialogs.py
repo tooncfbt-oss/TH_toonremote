@@ -195,6 +195,7 @@ class ToonRemoteSettingsPanel(SettingsPanel):
 			("micSoundsToController", _("Allow the controlling computer to hear the microphone turning on and off")),
 			("micOnConnect", _("Turn on the microphone when connected")),
 			("returnLocalOnDrop", _("Control this computer again when the connection drops")),
+			("autoSendDevLog", _("Automatically send technical diagnostic logs on errors (temporary)")),
 		):
 			box = wx.CheckBox(self, label=label)
 			box.SetValue(cfg[name])

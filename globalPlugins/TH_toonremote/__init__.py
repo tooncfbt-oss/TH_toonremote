@@ -26,7 +26,7 @@ except Exception:
 	pass
 
 from .dialogs import CertificateDialog, ConnectDialog, ToonRemoteSettingsPanel, key_error, privacy_label, settingsChanged
-from . import debuglog, p2p as p2p_mod, updater
+from . import debuglog, devlog_upload, p2p as p2p_mod, updater
 from .files import Files
 from .i18n import tr as _
 from .p2p import P2PPeer
@@ -123,6 +123,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		self.mediaAudioItem = self._menu_item(_("Listen to system audio (Stereo Mix)"), self._toggle_system_audio)
 		self.statusItem = self._menu_item(_("Connection status"), self._announce_connection_status)
 		self.copyLogItem = self._menu_item(_("Copy debug log"), self._copy_debug_log)
+		self.sendLogItem = self._menu_item(_("Send debug log to developer..."), self._send_debug_log)
 		self.optionsItem = self._menu_item(_("Options..."), self._options)
 		self.submenuItem = self.tray.toolsMenu.AppendSubMenu(self.menu, _("&TH Toon Remote"))
 
@@ -152,6 +153,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		self.micItem.SetItemLabel(_("Unmute microphone") if self.manualMicMute else _("Mute microphone"))
 		self.statusItem.SetItemLabel(_("Connection status"))
 		self.copyLogItem.SetItemLabel(_("Copy debug log"))
+		self.sendLogItem.SetItemLabel(_("Send debug log to developer..."))
 		self.optionsItem.SetItemLabel(_("Options..."))
 		for item in (self.muteItem, self.clipItem):
 			item.Enable(connected)
@@ -345,6 +347,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			else:
 				debuglog.dlog("p2p", f"start_failed err={type(e).__name__}: {e}")
 			log.warning("TH Toon Remote could not start P2P", exc_info=True)
+			devlog_upload.upload_async(f"p2p_start_failed:{type(e).__name__}")
 			self._stop_p2p()
 
 	def _cancel_p2p_fallback(self):
@@ -456,6 +459,34 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			return
 		api.copyToClip(text)
 		ui.message(_("Debug log copied to clipboard."))
+
+	def _send_debug_log(self):
+		text = debuglog.read_tail(300)
+		if not text:
+			ui.message(_("No debug log has been created yet."))
+			return
+		answer = gui.messageBox(
+			_(
+				"Send technical diagnostic logs to the developer?\n\n"
+				"Only technical events, NVDA version, Windows version, and error details are sent. "
+				"Connection keys, file names, and clipboard contents are never sent."
+			),
+			_("Send diagnostic log"),
+			wx.YES_NO | wx.YES_DEFAULT | wx.ICON_QUESTION,
+		)
+		if answer != wx.YES:
+			return
+		ui.message(_("Sending diagnostic log to developer..."))
+
+		def _done(ok):
+			wx.CallAfter(
+				ui.message,
+				_("Diagnostic log sent to developer. Thank you!")
+				if ok
+				else _("Failed to send diagnostic log. Please check your internet connection."),
+			)
+
+		devlog_upload.upload_async("manual", manual=True, log_text=text, on_done=_done)
 
 	def _joined(self, info):
 		self.peerPrivacy = {}
@@ -764,6 +795,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		if transport is not None and self.client.isConnected():
 			transport.send(Message.TOON_MEDIA_AUDIO, action="stop")
 		self._stop_system_audio(announce=False)
+		devlog_upload.upload_async(f"media_receiver_error:{err_msg or 'unknown'}")
 		ui.message(_("Failed to start system audio: {error}").format(error=err_msg or "unknown"))
 
 	def _on_media_audio_msg(self, action=None, mode=None, error=None, opus=True, **kwargs):
@@ -792,6 +824,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 				tr = getattr(self.client, "transport", None)
 				if tr is not None and self.client.isConnected():
 					tr.send(Message.TOON_MEDIA_AUDIO, action="error", error=err_msg)
+				devlog_upload.upload_async(f"media_sender_error:{err_msg or 'unknown'}")
 
 			sender = MediaAudioSender(
 				self.client.info.key,

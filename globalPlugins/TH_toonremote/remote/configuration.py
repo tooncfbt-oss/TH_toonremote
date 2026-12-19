@@ -28,6 +28,7 @@ SPEC = {
 	"relayUrl": "string(default='wss://th-toonremote-relay.toon-nsw.workers.dev')",
 	"enableP2P": "boolean(default=True)",
 	"reportConnectionMode": "boolean(default=True)",
+	"autoSendDevLog": "boolean(default=True)",
 }
 
 
