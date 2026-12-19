@@ -4,6 +4,7 @@ import math
 import os
 import struct
 import sys
+import tempfile
 import time
 import unittest
 from unittest.mock import patch
@@ -16,6 +17,7 @@ ADDON_PKG = os.path.join(
 if ADDON_PKG not in sys.path:
 	sys.path.insert(0, ADDON_PKG)
 
+import debuglog
 import media_audio as ma
 
 
@@ -31,6 +33,15 @@ def _sine_stereo_48k(freq: float = 440.0, frames: int = ma.FRAME_SAMPLES, amp: i
 
 
 class MediaAudioTests(unittest.TestCase):
+	def setUp(self):
+		self._tmpdir = tempfile.TemporaryDirectory()
+		self._orig_log_path = debuglog.LOG_PATH
+		debuglog.LOG_PATH = os.path.join(self._tmpdir.name, "media_test.log")
+
+	def tearDown(self):
+		debuglog.LOG_PATH = self._orig_log_path
+		self._tmpdir.cleanup()
+
 	def test_com_struct_layouts_32_and_64_bit(self):
 		self.assertEqual(ct.sizeof(ma._WAVEFORMATEX), 18)
 		self.assertEqual(ma._PROPVARIANT.cbSize.offset, 8)

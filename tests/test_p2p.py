@@ -10,12 +10,33 @@ ADDON_PKG = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file_
 if ADDON_PKG not in sys.path:
 	sys.path.insert(0, ADDON_PKG)
 
+import debuglog
 from p2p import P2PPeer
 from transfer import Offer, P2PTransferClient
 from voice import VoiceCipher, pack_voice_batch, unpack_voice_batch
 
 
 class P2PTests(unittest.TestCase):
+	def setUp(self):
+		self._tmpdir = tempfile.TemporaryDirectory()
+		self._orig_log_path = debuglog.LOG_PATH
+		debuglog.LOG_PATH = os.path.join(self._tmpdir.name, "p2p_test.log")
+
+	def tearDown(self):
+		debuglog.LOG_PATH = self._orig_log_path
+		self._tmpdir.cleanup()
+
+	def test_cand_type_parsing(self):
+		self.assertEqual(
+			P2PPeer._cand_type("candidate:1 1 UDP 2122260223 192.168.1.2 50000 typ host"),
+			"host",
+		)
+		self.assertEqual(
+			P2PPeer._cand_type("candidate:2 1 UDP 1686052607 203.0.113.5 54321 typ srflx raddr 192.168.1.2 rport 50000"),
+			"srflx",
+		)
+		self.assertEqual(P2PPeer._cand_type("malformed"), "unknown")
+
 	def test_p2p_voice_and_file_transfer(self):
 		q_a_file: Queue = Queue()
 		q_b_file: Queue = Queue()

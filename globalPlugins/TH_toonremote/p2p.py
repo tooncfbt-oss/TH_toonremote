@@ -181,6 +181,8 @@ class P2PPeer:
 		self._dead = False
 		self._logged_ctrl_tx = False
 		self._logged_ctrl_rx = False
+		self._local_cand_types: dict[str, int] = {}
+		self._remote_cand_types: dict[str, int] = {}
 		self.started_at = time.monotonic()
 		self._callbacks: list[object] = []
 		self._lib = _lib()
@@ -359,12 +361,24 @@ class P2PPeer:
 			"sdp_type": kind.decode("utf-8"),
 		})
 
+	@staticmethod
+	def _cand_type(cand: str) -> str:
+		parts = cand.split()
+		for i, tok in enumerate(parts):
+			if tok == "typ" and i + 1 < len(parts):
+				return parts[i + 1]
+		return "unknown"
+
 	def _on_local_candidate(self, _pc: int, cand: bytes, mid: bytes, _ptr) -> None:
 		if self._closed:
 			return
+		cand_str = cand.decode("utf-8", errors="ignore")
+		ctype = self._cand_type(cand_str)
+		with self._lock:
+			self._local_cand_types[ctype] = self._local_cand_types.get(ctype, 0) + 1
 		self._send_signal({
 			"kind": "candidate",
-			"candidate": cand.decode("utf-8"),
+			"candidate": cand_str,
 			"mid": mid.decode("utf-8"),
 		})
 
@@ -374,6 +388,8 @@ class P2PPeer:
 		with self._lock:
 			if self._closed:
 				return
+			if state == RTC_FAILED:
+				dlog("p2p", f"failed local_cands={self._local_cand_types} remote_cands={self._remote_cand_types}")
 			if state in (RTC_FAILED, RTC_CLOSED):
 				self._dead = True
 			if state in (RTC_DISCONNECTED, RTC_FAILED, RTC_CLOSED) and self._active:
@@ -413,6 +429,9 @@ class P2PPeer:
 			cand = msg.get("candidate")
 			mid = msg.get("mid")
 			if isinstance(cand, str) and isinstance(mid, str):
+				ctype = self._cand_type(cand)
+				with self._lock:
+					self._remote_cand_types[ctype] = self._remote_cand_types.get(ctype, 0) + 1
 				self._lib.rtcAddRemoteCandidate(pc, cand.encode("utf-8"), mid.encode("utf-8"))
 
 	def send_voice(self, data: bytes) -> bool:

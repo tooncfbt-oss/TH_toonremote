@@ -120,8 +120,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		self.sasItem = self._menu_item(_("Send Control+Alt+Delete"), self.client.sendSAS)
 		self.micItem = self._menu_item(_("Mute microphone"), self._toggle_mic)
 		self.otherMicItem = self._menu_item(_("Mute the other computer's microphone"), self._toggle_other_mic)
-		self.mediaAudioItem = self._menu_item(_("Listen to system audio (Stereo Mix)"), self._toggle_system_audio)
-		self.statusItem = self._menu_item(_("Connection status"), self._announce_connection_status)
+		self.mediaAudioItem = self._menu_item(_("Listen to system audio (Stereo Mix)"), lambda: self._toggle_system_audio(from_menu=True))
+		self.statusItem = self._menu_item(_("Connection status"), lambda: self._announce_connection_status(from_menu=True))
 		self.copyLogItem = self._menu_item(_("Copy debug log"), self._copy_debug_log)
 		self.sendLogItem = self._menu_item(_("Send debug log to developer..."), self._send_debug_log)
 		self.optionsItem = self._menu_item(_("Options..."), self._options)
@@ -165,7 +165,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		self.mediaAudioItem.SetItemLabel(
 			_("Stop listening to system audio (Stereo Mix)") if self.mediaAudioActive else _("Listen to system audio (Stereo Mix)")
 		)
-		self.mediaAudioItem.Enable(self._media_audio_allowed())
+		self.mediaAudioItem.Enable(connected and self.client.controller)
 		self.statusItem.Enable(connected)
 		self.sasItem.Enable(connected and self.client.controller)
 
@@ -443,17 +443,27 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		elif mode == "relay" and prev == "p2p":
 			delayedMessage(_("Switched back to server relay"))
 
-	def _announce_connection_status(self):
+	def _connection_status_text(self):
 		if not self.client.isConnected():
-			ui.message(_("Not connected"))
-		elif self.connectionMode == "p2p":
-			ui.message(_("Connected directly (P2P)"))
+			return _("Not connected")
+		if self.connectionMode == "p2p":
+			return _("Connected directly (P2P)")
+		if self.p2p is not None and not self.p2p.is_dead:
+			return _("Connected via server relay (trying direct P2P...)")
+		if self.p2pUnavailable:
+			return _("Connected via server relay (P2P unavailable)")
+		return _("Connected via server relay")
+
+	def _announce_connection_status(self, from_menu=False):
+		msg = self._connection_status_text()
+		if from_menu:
+			delayedMessage(msg)
 		else:
-			ui.message(_("Connected via server relay"))
+			ui.message(msg)
 
 	@script(description=_("Announce the current remote connection mode (P2P or server relay)"))
 	def script_connectionStatus(self, gesture):
-		self._announce_connection_status()
+		self._announce_connection_status(from_menu=False)
 
 	def _copy_debug_log(self):
 		text = debuglog.read_tail(200)
@@ -772,9 +782,28 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			and self.p2p.is_voice_ready
 		)
 
-	def _toggle_system_audio(self):
+	def _media_audio_unavailable_reason(self):
+		if not self.client.isConnected():
+			return _("Not connected")
+		if not self.client.controller:
+			return _("System audio listening is only available on the controlling computer")
+		if not self._mic_allowed():
+			return _("System audio listening requires microphone permission on both computers")
+		if self.connectionMode != "p2p":
+			if self.p2p is not None and not self.p2p.is_dead:
+				return _("Direct P2P connection is still being established. Please try again in a moment.")
+			return _("System audio listening requires a direct P2P connection; currently connected via server relay")
+		if self.p2p is None or not self.p2p.is_voice_ready:
+			return _("Direct P2P audio channel is not ready yet. Please try again in a moment.")
+		return _("System audio listening is only available when connected via P2P as controller")
+
+	def _toggle_system_audio(self, from_menu=False):
 		if not self._media_audio_allowed():
-			ui.message(_("System audio listening is only available when connected via P2P as controller"))
+			msg = self._media_audio_unavailable_reason()
+			if from_menu:
+				delayedMessage(msg)
+			else:
+				ui.message(msg)
 			return
 		transport = getattr(self.client, "transport", None)
 		if transport is None:
@@ -783,13 +812,13 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			return
 		if self.mediaAudioActive:
 			transport.send(Message.TOON_MEDIA_AUDIO, action="stop")
-			self._stop_system_audio(announce=True)
+			self._stop_system_audio(announce=True, from_menu=from_menu)
 		else:
 			self.mediaAudioPending = True
 			self._refresh()
 			transport.send(Message.TOON_MEDIA_AUDIO, action="start", opus=is_opus_available())
 
-	def _stop_system_audio(self, announce=False):
+	def _stop_system_audio(self, announce=False, from_menu=False):
 		if self.mediaSender is not None:
 			self.mediaSender.stop()
 			self.mediaSender = None
@@ -803,7 +832,11 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			self.client.manualMute = self._savedManualMuteBeforeMedia
 			self._savedManualMuteBeforeMedia = None
 		if announce and was_active:
-			ui.message(_("System audio listening stopped"))
+			msg = _("System audio listening stopped")
+			if from_menu:
+				delayedMessage(msg)
+			else:
+				ui.message(msg)
 		self._refresh()
 
 	def _on_media_receiver_error(self, receiver, err_msg):
