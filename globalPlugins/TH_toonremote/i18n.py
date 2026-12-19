@@ -82,6 +82,7 @@ THAI_TRANSLATIONS: dict[str, str] = {
 	"Sending diagnostic log to developer...": "กำลังส่งบันทึกดีบักให้ผู้พัฒนา...",
 	"Diagnostic log sent to developer. Thank you!": "ส่งบันทึกดีบักให้ผู้พัฒนาเรียบร้อยแล้ว ขอบคุณครับ",
 	"Failed to send diagnostic log. Please check your internet connection.": "ส่งบันทึกดีบักไม่สำเร็จ โปรดตรวจสอบการเชื่อมต่ออินเทอร์เน็ต",
+	"This diagnostic log has already been sent to the developer (no new events yet).": "บันทึกชุดนี้ส่งให้ผู้พัฒนาไปแล้ว (ยังไม่มีข้อมูลใหม่)",
 	"Automatically send technical diagnostic logs on errors (temporary)": "ช่วยส่งบันทึกทางเทคนิคให้ผู้พัฒนาอัตโนมัติเมื่อเกิดข้อผิดพลาด (ชั่วคราว)",
 	"Debug log copied to clipboard.": "คัดลอก Debug Log ไปยังคลิปบอร์ดแล้ว",
 	"Direct connection (P2P) active": "เชื่อมต่อโดยตรง (P2P) แล้ว",

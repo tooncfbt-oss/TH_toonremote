@@ -251,7 +251,16 @@ class DebugLogAndPrivacyTests(unittest.TestCase):
 			[p.value for p in Privacy],
 			["normal", "mic", "files", "control"],
 		)
-		debuglog.dlog("test", "hello-debug-log")
+		import tempfile
+		orig_path = debuglog.LOG_PATH
+		with tempfile.TemporaryDirectory() as tmpdir:
+			debuglog.LOG_PATH = os.path.join(tmpdir, "test_debug.log")
+			try:
+				debuglog.dlog("test", "hello-debug-log")
+				tail = debuglog.read_tail(10)
+				self.assertIn("hello-debug-log", tail)
+			finally:
+				debuglog.LOG_PATH = orig_path
 
 
 class TransportPongTimeoutTests(unittest.TestCase):
@@ -287,8 +296,6 @@ class TransportPongTimeoutTests(unittest.TestCase):
 			transport.PONG_TIMEOUT = 0.08
 			with self.assertRaises(WebSocketError):
 				transport._readLoop(FakeWS())
-		tail = debuglog.read_tail(10)
-		self.assertIn("hello-debug-log", tail)
 
 	def test_5gb_p2p_limits_and_offer(self):
 		self.assertEqual(MAX_RELAY_SIZE, 734003200)

@@ -225,6 +225,9 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		# is not said again; it is said only if what is allowed changes
 		self.peerPrivacy.pop(peer, None)
 		if not self.peerPrivacy:
+			if self.voice is not None:
+				self.voice.stop()
+				self.voice = None
 			self._stop_p2p()
 
 	# ------------------------------------------------------------ connection report (user 2026-12-04)
@@ -469,6 +472,13 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		if not text:
 			gui.messageBox(
 				_("No debug log has been created yet."),
+				_("Send diagnostic log"),
+				wx.OK | wx.ICON_INFORMATION,
+			)
+			return
+		if devlog_upload.is_duplicate_manual(text):
+			gui.messageBox(
+				_("This diagnostic log has already been sent to the developer (no new events yet)."),
 				_("Send diagnostic log"),
 				wx.OK | wx.ICON_INFORMATION,
 			)

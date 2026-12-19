@@ -4,6 +4,7 @@ Designed as a single isolated module so it can be removed cleanly once the add-o
 Only technical diagnostic lines are uploaded; connection keys, full room hashes, and user paths are scrubbed.
 """
 
+import hashlib
 import json
 import platform
 import re
@@ -19,16 +20,21 @@ except ImportError:
 
 AGENT = {"User-Agent": "NVDA-TH_toonremote", "Content-Type": "application/json"}
 AUTO_COOLDOWN_SECONDS = 600.0  # at most 1 automatic upload per 10 minutes
+MANUAL_DUP_COOLDOWN_SECONDS = 300.0  # suppress identical manual re-uploads for 5 minutes
 MAX_LOG_CHARS = 30_000
 DEFAULT_RELAY_URL = "wss://th-toonremote-relay.toon-nsw.workers.dev"
 
 _state_lock = threading.Lock()
 _last_auto_ts = 0.0
+_last_manual_hash = ""
+_last_manual_ts = 0.0
+_manual_in_flight = False
 
 _ROOM_HASH_RE = re.compile(r"\b((?:toon|oabi)-[0-9a-f]{8})[0-9a-f]{24,}\b", re.IGNORECASE)
 _SECRET_KV_RE = re.compile(r"(?i)\b(key|password|token|secret|authorization)\s*[:=]\s*([^\s,;\"'}\]]+)")
 _BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._\-]+")
 _USER_PATH_RE = re.compile(r"(?i)([A-Z]:\\Users\\)[^\\/\s]+")
+_NOISE_LINE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}(?:\.\d+)?\s+\[(?:devlog|test)\]\s", re.IGNORECASE)
 
 
 def endpoint_url(relay_url: str | None) -> str:
@@ -40,17 +46,58 @@ def endpoint_url(relay_url: str | None) -> str:
 	return f"{base}/devlog"
 
 
-def scrub_log(text: str) -> str:
-	"""Strip sensitive values before uploading diagnostic logs."""
+def filter_log_noise(text: str) -> str:
+	"""Drop self-generated [devlog] and [test] lines so uploads never mutate their own fingerprint."""
 	if not text:
 		return ""
-	cleaned = _ROOM_HASH_RE.sub(r"\1...", text)
+	kept = [line for line in text.splitlines() if not _NOISE_LINE_RE.match(line)]
+	return "\n".join(kept).strip()
+
+
+def scrub_log(text: str) -> str:
+	"""Strip sensitive values and uploader/test noise before uploading diagnostic logs."""
+	if not text:
+		return ""
+	filtered = filter_log_noise(text)
+	if not filtered:
+		return ""
+	cleaned = _ROOM_HASH_RE.sub(r"\1...", filtered)
 	cleaned = _BEARER_RE.sub("Bearer <redacted>", cleaned)
 	cleaned = _SECRET_KV_RE.sub(lambda m: f"{m.group(1)}=<redacted>", cleaned)
 	cleaned = _USER_PATH_RE.sub(r"\1<user>", cleaned)
 	if len(cleaned) > MAX_LOG_CHARS:
 		cleaned = cleaned[-MAX_LOG_CHARS:]
 	return cleaned
+
+
+def compute_fingerprint(text: str) -> str:
+	"""SHA-256 hex digest of scrubbed, noise-filtered diagnostic log content."""
+	normalized = scrub_log(text)
+	if not normalized:
+		return ""
+	return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+
+
+def is_duplicate_manual(text: str, now: float | None = None) -> bool:
+	"""Return True if this manual log has no new events since the last successful manual upload."""
+	fp = compute_fingerprint(text)
+	if not fp:
+		return True
+	cur = time.monotonic() if now is None else now
+	with _state_lock:
+		if _last_manual_hash == fp and _last_manual_ts and (cur - _last_manual_ts) < MANUAL_DUP_COOLDOWN_SECONDS:
+			return True
+	return False
+
+
+def _record_manual_sent(fp: str, now: float | None = None) -> None:
+	global _last_manual_hash, _last_manual_ts
+	if not fp:
+		return
+	cur = time.monotonic() if now is None else now
+	with _state_lock:
+		_last_manual_hash = fp
+		_last_manual_ts = cur
 
 
 def collect_metadata() -> dict[str, object]:
@@ -128,15 +175,29 @@ def upload_async(
 
 	url = endpoint_url(relay_url)
 	payload = build_payload(reason, log_text=log_text)
+	fp = compute_fingerprint(str(payload["log_text"]))
+	if manual:
+		global _manual_in_flight
+		with _state_lock:
+			if _manual_in_flight:
+				return False
+			_manual_in_flight = True
 
 	def _worker():
+		global _manual_in_flight
 		ok = False
 		try:
 			_post_json(url, payload)
 			ok = True
+			if manual:
+				_record_manual_sent(fp)
 			debuglog.dlog("devlog", f"uploaded reason={reason} manual={manual} bytes={len(str(payload['log_text']))}")
 		except Exception as exc:
 			debuglog.dlog("devlog", f"upload_failed reason={reason} err={type(exc).__name__}: {exc}")
+		finally:
+			if manual:
+				with _state_lock:
+					_manual_in_flight = False
 		if on_done is not None:
 			on_done(ok)
 

@@ -1,5 +1,6 @@
 import os
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -11,10 +12,22 @@ ADDON_PKG = os.path.join(
 if ADDON_PKG not in sys.path:
 	sys.path.insert(0, ADDON_PKG)
 
+import debuglog
 import devlog_upload as dl
 
 
 class DevLogUploadTests(unittest.TestCase):
+	def setUp(self):
+		self._tmpdir = tempfile.TemporaryDirectory()
+		self._orig_log_path = debuglog.LOG_PATH
+		debuglog.LOG_PATH = os.path.join(self._tmpdir.name, "debug.log")
+		dl._last_manual_hash = ""
+		dl._last_manual_ts = 0.0
+
+	def tearDown(self):
+		debuglog.LOG_PATH = self._orig_log_path
+		self._tmpdir.cleanup()
+
 	def test_endpoint_url(self):
 		self.assertEqual(
 			dl.endpoint_url("wss://th-toonremote-relay.toon-nsw.workers.dev/"),
@@ -69,6 +82,27 @@ class DevLogUploadTests(unittest.TestCase):
 		self.assertEqual(payload["reason"], "manual")
 		self.assertNotIn("secret", payload["log_text"])
 		self.assertNotIn("Alice", payload["log_text"])
+
+	def test_filter_noise_and_manual_duplicate_detection(self):
+		base_log = "2026-12-19 09:51:40.670 [voice] mute_changed muted=True"
+		mutated_log = (
+			base_log
+			+ "\n2026-12-19 09:52:43.163 [devlog] uploaded reason=manual manual=True bytes=100"
+			+ "\n2026-12-19 09:52:45.000 [test] hello-debug-log"
+		)
+		self.assertEqual(dl.compute_fingerprint(base_log), dl.compute_fingerprint(mutated_log))
+		self.assertNotIn("[devlog]", dl.scrub_log(mutated_log))
+		self.assertNotIn("[test]", dl.scrub_log(mutated_log))
+
+		self.assertFalse(dl.is_duplicate_manual(base_log, now=100.0))
+		dl._record_manual_sent(dl.compute_fingerprint(base_log), now=100.0)
+		self.assertTrue(dl.is_duplicate_manual(mutated_log, now=150.0))
+		self.assertFalse(dl.is_duplicate_manual(mutated_log, now=401.0))
+
+		with_new_event = mutated_log + "\n2026-12-19 09:53:00.000 [p2p] state_change state=2"
+		self.assertFalse(dl.is_duplicate_manual(with_new_event, now=150.0))
+
+		self.assertTrue(dl.is_duplicate_manual("2026-12-19 09:52:43.163 [devlog] uploaded ok", now=150.0))
 
 
 if __name__ == "__main__":

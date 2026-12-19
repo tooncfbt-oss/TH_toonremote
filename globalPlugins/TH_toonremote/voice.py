@@ -636,6 +636,7 @@ class Voice:
 		self.stop_event = threading.Event()
 		self.muted = threading.Event()
 		self.playback_muted = threading.Event()
+		self._last_logged_mute = None
 		self.set_muted(muted)
 		self.ws_lock = threading.Lock()
 		self.active_sockets = set()
@@ -665,11 +666,14 @@ class Voice:
 				ws.close()
 
 	def set_muted(self, muted):
-		if muted:
+		state = bool(muted)
+		if state:
 			self.muted.set()
 		else:
 			self.muted.clear()
-		dlog("voice", f"mute_changed muted={muted}")
+		if self._last_logged_mute != state:
+			self._last_logged_mute = state
+			dlog("voice", f"mute_changed muted={state}")
 
 	def set_playback_muted(self, muted):
 		if muted:
