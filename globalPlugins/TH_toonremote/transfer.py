@@ -11,7 +11,7 @@ import ssl
 import struct
 import tempfile
 from threading import Event
-from time import monotonic
+from time import monotonic, sleep
 import unicodedata
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
@@ -31,6 +31,9 @@ MAX_SIZE = MAX_P2P_SIZE
 CHUNK_SIZE = 524288  # 512 KiB per WebSocket/DataChannel binary frame
 WINDOW_CHUNKS = 2  # max 1 MiB in-flight so Durable Object stays well under 128 MB RAM
 P2P_WINDOW_CHUNKS = 8  # 4 MiB in-flight for high-speed P2P
+AUDIO_CHUNK_SIZE = 32768  # 32 KiB frames while voice / system audio shares the connection
+AUDIO_WINDOW_BYTES = 131072  # 128 KiB in flight while audio is running
+AUDIO_CHUNK_PAUSE = 0.004  # seconds between small chunks so audio packets get the link first
 _OFFSET_STRUCT = struct.Struct("!Q")
 _HEX_ID = re.compile(r"[0-9a-fA-F]{32}")
 _HEX16 = re.compile(r"[0-9a-f]{16}")
@@ -411,10 +414,13 @@ class WSTransferClient:
 class P2PTransferClient:
 	"""Streams AES-256-GCM encrypted 512 KiB chunks over a P2P DataChannel with sliding-window ACK."""
 
-	def __init__(self, p2p_peer, rx_queue, *, timeout: float = 30.0):
+	def __init__(self, p2p_peer, rx_queue, *, timeout: float = 30.0, audio_active=None):
 		self.p2p = p2p_peer
 		self.rx_queue = rx_queue
 		self.timeout = timeout
+		# audio_active(): True while the microphone or system audio is running on the same P2P connection. The file
+		# is then sent in small, paced chunks so the 20 ms voice frames are never held up behind a large file burst.
+		self.audio_active = audio_active if audio_active is not None else (lambda: False)
 
 	@staticmethod
 	def _check_cancel(cancel):
@@ -455,10 +461,13 @@ class P2PTransferClient:
 
 		sent_offset = 0
 		acked_offset = 0
-		max_in_flight = P2P_WINDOW_CHUNKS * CHUNK_SIZE
 
 		while sent_offset < size:
 			self._check_cancel(cancel)
+			# Re-evaluated every chunk, so starting or stopping the microphone mid-transfer takes effect at once.
+			polite = bool(self.audio_active())
+			chunk = AUDIO_CHUNK_SIZE if polite else CHUNK_SIZE
+			max_in_flight = AUDIO_WINDOW_BYTES if polite else P2P_WINDOW_CHUNKS * CHUNK_SIZE
 			while sent_offset - acked_offset >= max_in_flight or self.p2p.file_buffered_amount() > max_in_flight:
 				self._check_cancel(cancel)
 				item = self._recv(0.1)
@@ -470,13 +479,15 @@ class P2PTransferClient:
 					elif msg.get("type") in ("cancel", "peer_closed"):
 						raise Cancelled()
 
-			want = min(CHUNK_SIZE, size - sent_offset)
+			want = min(chunk, size - sent_offset)
 			block = encryptor.read(want)
 			if len(block) != want:
 				raise TransferError("file_changed")
 			if not self.p2p.send_file_binary(_OFFSET_STRUCT.pack(sent_offset) + block):
 				raise TransferError("p2p_disconnected")
 			sent_offset += len(block)
+			if polite:
+				sleep(AUDIO_CHUNK_PAUSE)
 
 			while True:
 				item = self._recv(0.0)

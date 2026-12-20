@@ -298,10 +298,6 @@ class FollowerSession(RemoteSession):
 		self.followers = set()
 		self.transport.transportClosing.register(self.handleTransportClosing)
 		self.transport.registerInbound(
-			RemoteMessageType.CHANNEL_JOINED,
-			self.handleChannelJoined,
-		)
-		self.transport.registerInbound(
 			RemoteMessageType.SET_BRAILLE_INFO,
 			self.handleBrailleInfo,
 		)
@@ -364,7 +360,8 @@ class FollowerSession(RemoteSession):
 		super().clearPeers()
 		self.setDisplaySize()
 
-	def close(self):
+	def close(self) -> None:
+		self._stopFollowerLeftTimer()
 		super().close()
 		self.clearPeers()
 		compat.brailleExtension("filter_displaySize").unregister(self.localMachine.handleFilterDisplaySize)
@@ -585,10 +582,6 @@ class LeaderSession(RemoteSession):
 			self.handleNVDANotConnected,
 		)
 		self.transport.registerInbound(
-			RemoteMessageType.CHANNEL_JOINED,
-			self.handleChannelJoined,
-		)
-		self.transport.registerInbound(
 			RemoteMessageType.SET_BRAILLE_INFO,
 			self.sendBrailleInfo,
 		)
@@ -598,7 +591,8 @@ class LeaderSession(RemoteSession):
 		self.unregisterCallbacks()
 		super().clearPeers()
 
-	def close(self):
+	def close(self) -> None:
+		self._stopFollowerLeftTimer()
 		super().close()
 		self.clearPeers()
 
@@ -626,10 +620,6 @@ class LeaderSession(RemoteSession):
 		if not self.followers and self.transport.connected:
 			# Translators: spoken on the controlling computer when the controlled one leaves the session
 			ui.message(_("The controlled computer disconnected"))
-
-	def close(self) -> None:
-		self._stopFollowerLeftTimer()
-		super().close()
 
 	def handleNVDANotConnected(self) -> None:
 		log.warning("Attempted to connect to remote NVDA that is not available")

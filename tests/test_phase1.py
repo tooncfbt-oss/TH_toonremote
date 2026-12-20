@@ -240,8 +240,16 @@ class UpdaterTests(unittest.TestCase):
 			expected = hashlib.sha256(b"hello-addon").hexdigest()
 			self.assertTrue(updater.verify_sha256(p, expected))
 			self.assertFalse(updater.verify_sha256(p, "0" * 64))
+			self.assertFalse(updater.verify_sha256(p, ""))
+			self.assertFalse(updater.verify_sha256(p, "not-a-sha256"))
 		finally:
 			os.unlink(p)
+
+		mf = "https://th-toonremote-relay.toon-nsw.workers.dev/updates/latest.json"
+		self.assertTrue(updater.is_safe_download_url("https://example.com/a.nvda-addon", mf))
+		self.assertFalse(updater.is_safe_download_url("http://evil.example/a.nvda-addon", mf))
+		self.assertFalse(updater.is_safe_download_url("file:///C:/a.nvda-addon", mf))
+		self.assertTrue(updater.is_safe_download_url("http://127.0.0.1:8787/a.nvda-addon", "http://127.0.0.1:8787/updates/latest.json"))
 
 
 class DebugLogAndPrivacyTests(unittest.TestCase):
@@ -482,6 +490,192 @@ class TransportPongTimeoutTests(unittest.TestCase):
 
 			transport.feed_p2p_control('{"type":"key","vk_code":65,"pressed":true}', origin=55)
 			self.assertEqual(allowed, [{"vk_code": 65, "pressed": True, "origin": 55}])
+
+	def test_sounds_chimes_and_shortcut_and_offer_down(self):
+		import pathlib, wave
+		sounds_dir = pathlib.Path(ADDON_PKG).parent.parent / "sounds"
+		for name in ("connected.wav", "disconnected.wav", "controlling.wav", "controlled.wav", "clipboardPush.wav", "clipboardReceive.wav"):
+			wav_path = sounds_dir / name
+			self.assertTrue(wav_path.is_file(), f"Missing {name}")
+			with wave.open(str(wav_path), "rb") as wf:
+				self.assertEqual(wf.getnchannels(), 1)
+				self.assertEqual(wf.getsampwidth(), 2)
+				self.assertGreater(wf.getnframes(), 1000)
+
+		init_src = (pathlib.Path(ADDON_PKG) / "__init__.py").read_text("utf-8")
+		self.assertIn('gesture="kb:windows+f11"', init_src)
+		self.assertNotIn('gesture="kb:alt+NVDA+tab"', init_src)
+		self.assertNotIn(".Enable(", init_src)
+		self.assertNotIn("wx.OK | wx.ICON_INFORMATION", init_src)
+
+		import importlib.util, types
+		from unittest.mock import patch
+		fake_ui = types.SimpleNamespace(message=lambda *a, **kw: None)
+		fake_gui = types.SimpleNamespace(mainFrame=None, messageBox=lambda *a, **kw: None)
+		fake_wx = types.SimpleNamespace(Dialog=object, CallAfter=lambda fn, *a, **kw: fn(*a, **kw), CallLater=lambda *a, **kw: None)
+		fake_log = types.SimpleNamespace(warning=lambda *a, **kw: None)
+		pkg_name = "_toon_test_pkg"
+		fake_pkg = types.ModuleType(pkg_name)
+		fake_pkg.__path__ = [ADDON_PKG]
+		fake_i18n = types.ModuleType(f"{pkg_name}.i18n")
+		fake_i18n.tr = lambda s: s
+		fake_remote = types.ModuleType(f"{pkg_name}.remote")
+		fake_remote.__path__ = [os.path.join(ADDON_PKG, "remote")]
+		fake_proto = types.ModuleType(f"{pkg_name}.remote.protocol")
+		fake_proto.RemoteMessageType = types.SimpleNamespace()
+		import transfer as transfer_mod
+		with patch.dict(sys.modules, {
+			"ui": fake_ui, "gui": fake_gui, "wx": fake_wx,
+			"logHandler": types.SimpleNamespace(log=fake_log),
+			pkg_name: fake_pkg,
+			f"{pkg_name}.i18n": fake_i18n,
+			f"{pkg_name}.remote": fake_remote,
+			f"{pkg_name}.remote.protocol": fake_proto,
+			f"{pkg_name}.transfer": transfer_mod,
+		}):
+			spec = importlib.util.spec_from_file_location(f"{pkg_name}.files", os.path.join(ADDON_PKG, "files.py"))
+			files_mod = importlib.util.module_from_spec(spec)
+			spec.loader.exec_module(files_mod)
+			from transfer import TransferError
+			fake_p2p = types.SimpleNamespace(is_file_ready=True)
+			f = files_mod.Files(
+				transport=None, switch_to_local=lambda: None, has_peer=lambda: True,
+				relay_url="wss://relay.example", room="r1",
+				get_p2p=lambda: fake_p2p, get_p2p_queue=lambda: object(),
+			)
+			offer_relay = Offer("a" * 32, "ws-relay", "x.bin", 10, "0" * 32, "0" * 16)
+			_, c_relay = f._select_download_client(offer_relay)
+			self.assertIsInstance(c_relay, files_mod.WSTransferClient)
+
+			offer_p2p = Offer("a" * 32, "p2p", "x.bin", 10, "0" * 32, "0" * 16)
+			_, c_p2p = f._select_download_client(offer_p2p)
+			self.assertIsInstance(c_p2p, files_mod.P2PTransferClient)
+
+			offer_legacy = Offer("a" * 32, "ws", "x.bin", 10, "0" * 32, "0" * 16)
+			_, c_legacy = f._select_download_client(offer_legacy)
+			self.assertIsInstance(c_legacy, files_mod.P2PTransferClient)
+
+			fake_p2p.is_file_ready = False
+			with self.assertRaises(TransferError) as ctx:
+				f._select_download_client(offer_p2p)
+			self.assertEqual(ctx.exception.code, "p2p_disconnected")
+
+	def test_ws_client_hardening_and_transport_error_classification(self):
+		import socket, ssl, threading
+		from unittest.mock import patch
+		import remote.ws_client as wsc
+
+		# IPv6 host bracket helper
+		self.assertEqual(wsc._format_host("::1"), "[::1]")
+		self.assertEqual(wsc._format_host("example.com"), "example.com")
+
+		# Verify default User-Agent header and non-101 CF-Ray/cf-mitigated diagnostics
+		seen_headers = {}
+		srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+		srv.bind(("127.0.0.1", 0))
+		port = srv.getsockname()[1]
+		srv.listen(1)
+
+		def _serve_403():
+			conn, _ = srv.accept()
+			try:
+				data = conn.recv(4096).decode("latin-1")
+				seen_headers["raw"] = data
+				conn.sendall(
+					b"HTTP/1.1 403 Forbidden\r\n"
+					b"CF-Ray: abc123-BKK\r\n"
+					b"cf-mitigated: challenge\r\n"
+					b"Content-Length: 0\r\n\r\n"
+				)
+			finally:
+				conn.close()
+				srv.close()
+
+		t = threading.Thread(target=_serve_403, daemon=True)
+		t.start()
+		with patch.object(wsc, "_resolve_proxy", return_value=None):
+			with self.assertRaises(wsc.WebSocketError) as ctx:
+				wsc.WebSocketClient.connect(f"ws://127.0.0.1:{port}/ws/control?room=test", timeout=3.0)
+		t.join(timeout=2.0)
+		self.assertIn("User-Agent: NVDA-TH_toonremote", seen_headers["raw"])
+		self.assertEqual(ctx.exception.status_code, 403)
+		self.assertEqual(ctx.exception.cf_ray, "abc123-BKK")
+		self.assertEqual(ctx.exception.cf_mitigated, "challenge")
+
+		# Nonblocking close succeeds even while _send_lock is held
+		c_sock, s_sock = socket.socketpair()
+		try:
+			client = wsc.WebSocketClient(c_sock)
+			client._send_lock.acquire()
+			try:
+				client.close(nonblocking=True)
+				self.assertTrue(client._closed)
+			finally:
+				client._send_lock.release()
+		finally:
+			s_sock.close()
+
+		# Transport error classification & _readLoop ValueError resilience
+		import types
+		fake_wx = types.SimpleNamespace(CallAfter=lambda fn, *a, **kw: fn(*a, **kw))
+		fake_log = types.SimpleNamespace(debug=lambda *a, **kw: None, info=lambda *a, **kw: None, warning=lambda *a, **kw: None, error=lambda *a, **kw: None)
+		fake_ep = types.SimpleNamespace(Action=type("Action", (), {"__init__": lambda self: setattr(self, "_cbs", []), "register": lambda self, cb: self._cbs.append(cb), "notify": lambda self, **kw: [cb(**kw) for cb in self._cbs]}), HandlerRegistrar=object)
+		fake_cfg = types.SimpleNamespace(getRemoteConfig=lambda: {})
+		fake_ser = types.SimpleNamespace(Serializer=object)
+		with patch.dict(sys.modules, {"wx": fake_wx, "logHandler": types.SimpleNamespace(log=fake_log), "extensionPoints": fake_ep, "remote.configuration": fake_cfg, "remote.serializer": fake_ser}):
+			import importlib
+			import remote.transport as tr
+			importlib.reload(tr)
+			self.assertEqual(tr.WebSocketRelayTransport._classify_connect_error(ssl.SSLCertVerificationError("bad")), "tls")
+			self.assertEqual(tr.WebSocketRelayTransport._classify_connect_error(wsc.WebSocketError("403", status_code=403)), "http_403")
+			self.assertEqual(tr.WebSocketRelayTransport._classify_connect_error(wsc.WebSocketError("429", status_code=429)), "http_429")
+			self.assertEqual(tr.WebSocketRelayTransport._classify_connect_error(OSError("reset")), "network")
+
+			# Blank relayUrl falls back to DEFAULT_RELAY_URL
+			t_blank = tr.WebSocketRelayTransport(serializer=None, relayUrl="", channel="toon-" + "0" * 64, connectionType="master")
+			self.assertTrue(t_blank.relayUrl.startswith("wss://"))
+
+			# _readLoop raising ValueError (concurrent socket close) does not crash run()
+			class _DummySer:
+				def serialize(self, type=None, **kwargs):
+					return b'{"type":"ok"}'
+			t_val = tr.WebSocketRelayTransport(serializer=_DummySer(), relayUrl="wss://relay.example", channel="toon-" + "0" * 64, connectionType="master")
+			class _FakeWs:
+				last_rx = 0.0
+				def recv(self, timeout=0.25):
+					raise ValueError("file descriptor cannot be a negative integer (-1)")
+				def send_text(self, text):
+					pass
+				def close(self, nonblocking=False):
+					pass
+			with patch.object(tr.WebSocketClient, "connect", return_value=_FakeWs()):
+				t_val.run()  # must catch ValueError cleanly
+
+	def test_leader_session_single_close_and_voice_is_audio_flowing(self):
+		import ast, pathlib, time
+		session_src = (pathlib.Path(ADDON_PKG) / "remote" / "session.py").read_text("utf-8")
+		tree = ast.parse(session_src)
+		for node in tree.body:
+			if isinstance(node, ast.ClassDef) and node.name == "LeaderSession":
+				close_defs = [n for n in node.body if isinstance(n, ast.FunctionDef) and n.name == "close"]
+				self.assertEqual(len(close_defs), 1, "LeaderSession.close must be defined exactly once")
+				calls = [
+					c.func.attr for c in ast.walk(close_defs[0])
+					if isinstance(c, ast.Call) and isinstance(c.func, ast.Attribute)
+				]
+				self.assertIn("clearPeers", calls)
+				self.assertIn("_stopFollowerLeftTimer", calls)
+
+		from voice import Voice
+		v = Voice("secret", True, None, lambda: None, muted=True)
+		self.assertFalse(v.is_audio_flowing())
+		v.set_muted(False)
+		self.assertTrue(v.is_audio_flowing())
+		v.set_muted(True)
+		v.last_rx_ts = time.monotonic()
+		self.assertTrue(v.is_audio_flowing())
+		v.last_rx_ts = time.monotonic() - 10.0
+		self.assertFalse(v.is_audio_flowing())
 
 
 if __name__ == "__main__":

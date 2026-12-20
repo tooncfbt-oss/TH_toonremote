@@ -40,7 +40,7 @@ import wx
 from extensionPoints import Action, HandlerRegistrar
 
 from . import configuration
-from .connectionInfo import ConnectionInfo
+from .connectionInfo import ConnectionInfo, DEFAULT_RELAY_URL
 from .protocol import PROTOCOL_VERSION, RemoteMessageType
 from .serializer import Serializer
 from .ws_client import OPCODE_TEXT, WebSocketClient, WebSocketClosed, WebSocketError
@@ -50,6 +50,11 @@ try:
 except ImportError:
 	def dlog(_cat: str, _msg: str) -> None:
 		pass
+
+try:
+	from .. import devlog_upload
+except ImportError:
+	devlog_upload = None
 
 
 @dataclass
@@ -284,7 +289,11 @@ class TCPTransport(Transport):
 		sock = socket.create_connection((host, port), self.timeout)
 		try:
 			sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-			sock.ioctl(socket.SIO_KEEPALIVE_VALS, (1, 60000, 2000))
+			if hasattr(socket, "SIO_KEEPALIVE_VALS"):
+				try:
+					sock.ioctl(socket.SIO_KEEPALIVE_VALS, (1, 60000, 2000))
+				except OSError:
+					pass
 			return context.wrap_socket(sock, server_hostname=host)
 		except BaseException:
 			sock.close()
@@ -560,7 +569,7 @@ class WebSocketRelayTransport(Transport):
 		insecure: bool = False,
 	) -> None:
 		super().__init__(serializer=serializer)
-		self.relayUrl = relayUrl.rstrip("/")
+		self.relayUrl = (relayUrl or DEFAULT_RELAY_URL).strip().rstrip("/")
 		self.timeout = timeout
 		self.channel = channel
 		self.connectionType = connectionType
@@ -569,6 +578,9 @@ class WebSocketRelayTransport(Transport):
 		self.closed = False
 		self.ws: WebSocketClient | None = None
 		self.p2pControlSender: Callable[[str], bool] | None = None
+		self.lastConnectError: Exception | None = None
+		self.lastConnectErrorKind: str = ""
+		self.connectAttempts: int = 0
 		self.stateLock = threading.RLock()
 		self.queue: Queue[str | None] = Queue()
 		self.reconnectorThread = ConnectorThread(self, reconnectDelay=5, backoff=(1.0, 2.0, 5.0))
@@ -588,20 +600,52 @@ class WebSocketRelayTransport(Transport):
 		self.send(RemoteMessageType.PROTOCOL_VERSION, version=self.protocolVersion)
 		self.send(RemoteMessageType.JOIN, channel=self.channel, connection_type=self.connectionType)
 
+	@staticmethod
+	def _classify_connect_error(err: Exception) -> str:
+		if isinstance(err, ssl.SSLCertVerificationError):
+			return "tls"
+		status_code = getattr(err, "status_code", None)
+		if status_code == 429:
+			return "http_429"
+		if status_code == 403:
+			return "http_403"
+		if status_code in (400, 404, 426):
+			return "http_4xx"
+		return "network"
+
 	def run(self) -> None:
 		if self.closed:
 			return
 		url = f"{self.relayUrl}/ws/control?room={self.channel}"
 		try:
 			ws = WebSocketClient.connect(url, timeout=self.timeout, insecure=self.insecure)
-		except (OSError, ValueError, WebSocketError):
+		except (ssl.SSLCertVerificationError, WebSocketError, OSError, ValueError) as err:
+			self.connectAttempts += 1
+			self.lastConnectError = err
+			kind = self._classify_connect_error(err)
+			self.lastConnectErrorKind = kind
+			safe_host = self.relayUrl.split("?", 1)[0]
+			log.warning(
+				"TH Toon Remote WSS connect failed host=%s kind=%s attempt=%d err=%s: %s",
+				safe_host, kind, self.connectAttempts, type(err).__name__, err,
+			)
+			dlog("transport", f"ws_connect_failed host={safe_host} kind={kind} attempt={self.connectAttempts} err={type(err).__name__}: {err}")
+			if devlog_upload is not None:
+				try:
+					devlog_upload.upload_async(f"ws_connect_failed:{kind}")
+				except Exception:
+					pass
 			if not self.closed:
 				self.transportConnectionFailed.notify()
 			return
 
+		self.lastConnectError = None
+		self.lastConnectErrorKind = ""
+		self.connectAttempts = 0
+
 		with self.stateLock:
 			if self.closed:
-				ws.close()
+				ws.close(nonblocking=True)
 				return
 			self.ws = ws
 			self.onTransportConnected()
@@ -610,7 +654,7 @@ class WebSocketRelayTransport(Transport):
 
 		try:
 			self._readLoop(ws)
-		except (OSError, WebSocketError):
+		except (OSError, ValueError, WebSocketError):
 			pass
 		finally:
 			with self.stateLock:
@@ -720,5 +764,5 @@ class WebSocketRelayTransport(Transport):
 			self.connectedEvent.clear()
 			self.reconnectorThread.stopEvent.set()
 			if self.ws is not None:
-				self.ws.close()
+				self.ws.close(nonblocking=True)
 		self.transportClosing.notify()

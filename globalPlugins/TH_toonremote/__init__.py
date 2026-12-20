@@ -113,61 +113,109 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		self.tray = gui.mainFrame.sysTrayIcon
 		self.menu = wx.Menu()
 		self.menuHandlers = []
-		self.connectionItem = self._menu_item(_("Connect..."), self._toggle_connection)
-		self.muteItem = self._menu_item(_("Mute remote"), self._toggle_mute)
-		self.clipItem = self._menu_item(_("Send clipboard"), self.client.pushClipboard)
-		self.fileItem = self._menu_item(_("Send file..."), self._send_file)
-		self.sasItem = self._menu_item(_("Send Control+Alt+Delete"), self.client.sendSAS)
-		self.micItem = self._menu_item(_("Mute microphone"), self._toggle_mic)
-		self.otherMicItem = self._menu_item(_("Mute the other computer's microphone"), self._toggle_other_mic)
-		self.mediaAudioItem = self._menu_item(_("Listen to system audio (Stereo Mix)"), lambda: self._toggle_system_audio(from_menu=True))
-		self.statusItem = self._menu_item(_("Connection status"), lambda: self._announce_connection_status(from_menu=True))
-		self.copyLogItem = self._menu_item(_("Copy debug log"), self._copy_debug_log)
-		self.sendLogItem = self._menu_item(_("Send debug log to developer..."), self._send_debug_log)
-		self.optionsItem = self._menu_item(_("Options..."), self._options)
+		self._menuLayout = None
+		self._menuOpen = False
+		self._menuDirty = False
+		self._menuDefs = {
+			"connection": (wx.NewIdRef(), self._toggle_connection),
+			"mute": (wx.NewIdRef(), self._toggle_mute),
+			"clip": (wx.NewIdRef(), self.client.pushClipboard),
+			"file": (wx.NewIdRef(), self._send_file),
+			"sas": (wx.NewIdRef(), self.client.sendSAS),
+			"mic": (wx.NewIdRef(), self._toggle_mic),
+			"otherMic": (wx.NewIdRef(), self._toggle_other_mic),
+			"mediaAudio": (wx.NewIdRef(), lambda: self._toggle_system_audio(from_menu=True)),
+			"status": (wx.NewIdRef(), lambda: self._announce_connection_status(from_menu=True)),
+			"copyLog": (wx.NewIdRef(), self._copy_debug_log),
+			"sendLog": (wx.NewIdRef(), self._send_debug_log),
+			"options": (wx.NewIdRef(), self._options),
+		}
+		for item_id, action in self._menuDefs.values():
+			def run(event, cb=action):
+				wx.CallAfter(cb)
+
+			self.tray.Bind(wx.EVT_MENU, run, id=item_id)
+			self.menuHandlers.append((item_id, run))
+		self.tray.Bind(wx.EVT_MENU_OPEN, self._on_menu_open)
+		self.tray.Bind(wx.EVT_MENU_CLOSE, self._on_menu_close)
 		self.submenuItem = self.tray.toolsMenu.AppendSubMenu(self.menu, _("&TH Toon Remote"))
 
-	def _menu_item(self, label, action):
-		item = self.menu.Append(wx.ID_ANY, label)
+	def _on_menu_open(self, event):
+		if event.GetMenu() is self.menu:
+			self._menuOpen = True
+		event.Skip()
 
-		def run(event):
-			wx.CallAfter(action)
+	def _on_menu_close(self, event):
+		if event.GetMenu() is self.menu:
+			self._menuOpen = False
+			if self._menuDirty:
+				self._menuDirty = False
+				wx.CallAfter(self._refresh)
+		event.Skip()
 
-		self.tray.Bind(wx.EVT_MENU, run, item)
-		self.menuHandlers.append((item, run))
-		return item
+	def _has_peer(self):
+		session = self.client.session
+		return bool(session is not None and session.connectedClientsCount > 0)
+
+	def _has_follower(self):
+		session = self.client.session
+		return bool(session is not None and session.connectedFollowersCount > 0)
+
+	def _desired_menu_entries(self):
+		"""Return ordered (key, label) pairs for actions currently usable (unused items are hidden, not disabled)."""
+		connected = self.client.isConnected()
+		has_peer = connected and self._has_peer()
+		entries = [
+			("connection", _("Disconnect") if self.client.pending else _("Connect...")),
+		]
+		if connected:
+			entries.append(("mute", _("Unmute remote") if self.client.manualMute else _("Mute remote")))
+		if has_peer:
+			entries.append(("clip", _("Send clipboard")))
+		if self._files_allowed():
+			entries.append(("file", _("Send file...")))
+		if connected and self.client.controller and self._has_follower():
+			entries.append(("sas", _("Send Control+Alt+Delete")))
+		if self._mic_allowed():
+			entries.append(("mic", _("Unmute microphone") if self.manualMicMute else _("Mute microphone")))
+			entries.append((
+				"otherMic",
+				_("Unmute the other computer's microphone") if self.voicePlaybackMuted else _("Mute the other computer's microphone"),
+			))
+		if self._media_audio_allowed():
+			entries.append((
+				"mediaAudio",
+				_("Stop listening to system audio (Stereo Mix)") if self.mediaAudioActive else _("Listen to system audio (Stereo Mix)"),
+			))
+		if self.client.pending:
+			entries.append(("status", _("Connection status")))
+		entries.append(("copyLog", _("Copy debug log")))
+		entries.append(("sendLog", _("Send debug log to developer...")))
+		entries.append(("options", _("Options...")))
+		return entries
 
 	def _refresh(self):
 		if self.menu is None:
 			return
-		connected = self.client.isConnected()
 		self.client.localMachine.isMuted = self.client.manualMute
 		if self.voice:
 			self.voice.set_muted(self.manualMicMute)
 			self.voice.set_playback_muted(self.voicePlaybackMuted)
-		self.connectionItem.SetItemLabel(_("Disconnect") if self.client.pending else _("Connect..."))
-		self.muteItem.SetItemLabel(_("Unmute remote") if self.client.manualMute else _("Mute remote"))
-		self.clipItem.SetItemLabel(_("Send clipboard"))
-		self.fileItem.SetItemLabel(_("Send file..."))
-		self.sasItem.SetItemLabel(_("Send Control+Alt+Delete"))
-		self.micItem.SetItemLabel(_("Unmute microphone") if self.manualMicMute else _("Mute microphone"))
-		self.statusItem.SetItemLabel(_("Connection status"))
-		self.copyLogItem.SetItemLabel(_("Copy debug log"))
-		self.sendLogItem.SetItemLabel(_("Send debug log to developer..."))
-		self.optionsItem.SetItemLabel(_("Options..."))
-		for item in (self.muteItem, self.clipItem):
-			item.Enable(connected)
-		self.fileItem.Enable(self._files_allowed())
-		self.micItem.Enable(self._mic_allowed())
-		self.otherMicItem.SetItemLabel(
-			_("Unmute the other computer's microphone") if self.voicePlaybackMuted else _("Mute the other computer's microphone"))
-		self.otherMicItem.Enable(self._mic_allowed())
-		self.mediaAudioItem.SetItemLabel(
-			_("Stop listening to system audio (Stereo Mix)") if self.mediaAudioActive else _("Listen to system audio (Stereo Mix)")
-		)
-		self.mediaAudioItem.Enable(connected and self.client.controller)
-		self.statusItem.Enable(connected)
-		self.sasItem.Enable(connected and self.client.controller)
+		entries = self._desired_menu_entries()
+		layout = tuple(entries)
+		if layout == self._menuLayout:
+			self._menuDirty = False
+			return
+		if self._menuOpen:
+			self._menuDirty = True
+			return
+		self._menuDirty = False
+		self._menuLayout = layout
+		for existing in list(self.menu.GetMenuItems()):
+			self.menu.Delete(existing.GetId())
+		for key, label in entries:
+			item_id, _action = self._menuDefs[key]
+			self.menu.Append(item_id, label)
 
 	# ------------------------------------------------------------ privacy
 	# Each side tells the other its Privacy choice (TOON_PRIVACY). The microphone and file transfer work only
@@ -229,6 +277,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 				self.voice.stop()
 				self.voice = None
 			self._stop_p2p()
+		self._refresh()
 
 	# ------------------------------------------------------------ connection report (user 2026-12-04)
 	# "Target connected with Normal connection, match" on the controlling computer, "Controller connected with ...,
@@ -257,6 +306,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			self._maybe_start_p2p()
 			if self.p2p is not None and getRemoteConfig()["enableP2P"] and self.client.isConnected():
 				self.client.transport.send(Message.TOON_P2P_SIGNAL, kind="ready")
+		self._refresh()
 
 	def _apply_privacy(self):
 		if not self.peerPrivacy or not self.client.isConnected():
@@ -438,15 +488,19 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		self._refresh()
 		if not getRemoteConfig()["reportConnectionMode"] or not self.client.isConnected():
 			return
-		if mode == "p2p" and prev != "p2p":
+		if mode == "p2p" and prev != "p2p" and self._has_peer():
 			delayedMessage(_("Direct connection (P2P) active"))
 		elif mode == "relay" and prev == "p2p":
 			delayedMessage(_("Switched back to server relay"))
 
 	def _connection_status_text(self):
-		if not self.client.isConnected():
+		if not self.client.pending:
 			return _("Not connected")
-		if self.connectionMode == "p2p":
+		if not self.client.isConnected():
+			return _("Connecting to server relay...")
+		if not self._has_peer():
+			return _("Connected to server relay (waiting for the other computer)")
+		if self.connectionMode == "p2p" and self.p2p is not None and not self.p2p.is_dead:
 			return _("Connected directly (P2P)")
 		if self.p2p is not None and not self.p2p.is_dead:
 			return _("Connected via server relay (trying direct P2P...)")
@@ -456,10 +510,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 
 	def _announce_connection_status(self, from_menu=False):
 		msg = self._connection_status_text()
-		if from_menu:
-			delayedMessage(msg)
-		else:
-			ui.message(msg)
+		delayedMessage(msg)
 
 	@script(description=_("Announce the current remote connection mode (P2P or server relay)"))
 	def script_connectionStatus(self, gesture):
@@ -468,43 +519,19 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 	def _copy_debug_log(self):
 		text = debuglog.read_tail(200)
 		if not text:
-			gui.messageBox(
-				_("No debug log has been created yet."),
-				_("Copy debug log"),
-				wx.OK | wx.ICON_INFORMATION,
-			)
+			delayedMessage(_("No debug log has been created yet."))
 			return
 		api.copyToClip(text)
 		delayedMessage(_("Debug log copied to clipboard."))
 
 	def _send_debug_log(self):
-		text = debuglog.read_tail(300)
+		text, snap_size = debuglog.read_tail_with_size(300)
 		if not text:
-			gui.messageBox(
-				_("No debug log has been created yet."),
-				_("Send diagnostic log"),
-				wx.OK | wx.ICON_INFORMATION,
-			)
+			delayedMessage(_("No debug log has been created yet."))
 			return
 		if devlog_upload.is_duplicate_manual(text):
-			gui.messageBox(
-				_("This diagnostic log has already been sent to the developer (no new events yet)."),
-				_("Send diagnostic log"),
-				wx.OK | wx.ICON_INFORMATION,
-			)
+			delayedMessage(_("This diagnostic log has already been sent to the developer (no new events yet)."))
 			return
-		answer = gui.messageBox(
-			_(
-				"Send technical diagnostic logs to the developer?\n\n"
-				"Only technical events, NVDA version, Windows version, and error details are sent. "
-				"Connection keys, file names, and clipboard contents are never sent."
-			),
-			_("Send diagnostic log"),
-			wx.YES_NO | wx.YES_DEFAULT | wx.ICON_QUESTION,
-		)
-		if answer != wx.YES:
-			return
-		delayedMessage(_("Sending diagnostic log to developer..."))
 
 		def _done(ok):
 			wx.CallAfter(
@@ -514,7 +541,28 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 				else _("Failed to send diagnostic log. Please check your internet connection."),
 			)
 
-		devlog_upload.upload_async("manual", manual=True, log_text=text, on_done=_done)
+		queued = devlog_upload.upload_async(
+			"manual",
+			manual=True,
+			log_text=text,
+			uploaded_bytes=snap_size,
+			on_done=_done,
+		)
+		if queued:
+			delayedMessage(_("Sending diagnostic log to developer..."))
+		else:
+			delayedMessage(_("A diagnostic log upload is already in progress."))
+
+	def _audio_active(self):
+		"""True while voice is actually flowing or system audio is running (read from the file worker thread)."""
+		voice = self.voice
+		voice_flowing = voice is not None and voice.is_audio_flowing()
+		return (
+			voice_flowing
+			or self.mediaAudioActive
+			or self.mediaSender is not None
+			or self.mediaReceiver is not None
+		)
 
 	def _joined(self, info):
 		self.peerPrivacy = {}
@@ -528,6 +576,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			self._files_allowed, info.key, self._block_remote_input,
 			relay_url=info.relayUrl, room=info.room,
 			get_p2p=lambda: self.p2p, get_p2p_queue=lambda: self.p2pFileQueue,
+			audio_active=self._audio_active,
 		)
 		self.client.session.registerFileHandlers(self.files)
 		transport.registerInbound(Message.TOON_PRIVACY, self._on_privacy)
@@ -574,7 +623,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		if self.terminated:
 			return
 		if self.client.pending:
-			ui.message(_("Already connected") if self.client.isConnected() else _("Connection is already in progress"))
+			delayedMessage(_("Already connected") if self.client.isConnected() else _("Connection is already in progress"))
 			return
 		if not self.menuAvailable or self.connectDialog is not None or self.certificateDialog is not None:
 			return
@@ -636,10 +685,10 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 
 	def _toggle_mic(self):
 		if not self.client.isConnected():
-			ui.message(_("Not connected"))
+			delayedMessage(_("Not connected"))
 			return
 		if not self._mic_allowed():
-			ui.message(_("The microphone is off for this connection."))
+			delayedMessage(_("The microphone is off for this connection."))
 			return
 		if self._by_controller():
 			return
@@ -651,10 +700,10 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		def cue():
 			if self.manualMicMute:
 				tones.beep(400, 80)
-				ui.message(_("Microphone off"))
+				delayedMessage(_("Microphone off"))
 			else:
 				tones.beep(1000, 80)
-				ui.message(_("Microphone on"))
+				delayedMessage(_("Microphone on"))
 
 		session = self.client.session
 		# Privacy (user 2026-12-04): on the controlled computer the microphone on/off cue stays here unless
@@ -669,26 +718,26 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 
 	def _toggle_other_mic(self):
 		if not self.client.isConnected():
-			ui.message(_("Not connected"))
+			delayedMessage(_("Not connected"))
 			return
 		if not self._mic_allowed():
-			ui.message(_("The microphone is off for this connection."))
+			delayedMessage(_("The microphone is off for this connection."))
 			return
 		if self._by_controller():
 			return
 		self.voicePlaybackMuted = not self.voicePlaybackMuted
 		self._refresh()
 		if self.voicePlaybackMuted:
-			ui.message(_("The other computer's microphone muted"))
+			delayedMessage(_("The other computer's microphone muted"))
 		else:
-			ui.message(_("The other computer's microphone unmuted"))
+			delayedMessage(_("The other computer's microphone unmuted"))
 
 	def _by_controller(self):
 		"""On the controlled computer, True (and says so) when the action was just started by the controller's
 		keys: the microphone, "Mute remote" and accepting files belong to the person at this computer."""
 		if self.client.isConnected() and not self.client.controller and self.client.localMachine.inputFromRemote():
 			log.info("TH Toon Remote refused an action started by the controlling computer")
-			ui.message(_("Only the person at this computer can do this."))
+			delayedMessage(_("Only the person at this computer can do this."))
 			return True
 		return False
 
@@ -707,10 +756,10 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 
 	def _send_file(self):
 		if self.files is None or not self.client.isConnected():
-			ui.message(_("Not connected"))
+			delayedMessage(_("Not connected"))
 			return
 		if not self._files_allowed():
-			ui.message(_("File transfer is off for this connection."))
+			delayedMessage(_("File transfer is off for this connection."))
 			return
 		# the controller may not send this computer's files to itself (e.g. through this computer's NVDA menu)
 		if self._by_controller():
@@ -758,7 +807,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 	def script_muteOtherMicrophone(self, gesture):
 		self._toggle_other_mic()
 
-	@script(description=_("Switch between controlling the local and remote computers"), gesture="kb:alt+NVDA+tab")
+	@script(description=_("Switch between controlling the local and remote computers"), gesture="kb:windows+f11")
 	def script_toggleControl(self, gesture):
 		self.client.toggleRemoteKeyControl(gesture)
 
@@ -799,11 +848,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 
 	def _toggle_system_audio(self, from_menu=False):
 		if not self._media_audio_allowed():
-			msg = self._media_audio_unavailable_reason()
-			if from_menu:
-				delayedMessage(msg)
-			else:
-				ui.message(msg)
+			delayedMessage(self._media_audio_unavailable_reason())
 			return
 		transport = getattr(self.client, "transport", None)
 		if transport is None:
@@ -832,11 +877,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			self.client.manualMute = self._savedManualMuteBeforeMedia
 			self._savedManualMuteBeforeMedia = None
 		if announce and was_active:
-			msg = _("System audio listening stopped")
-			if from_menu:
-				delayedMessage(msg)
-			else:
-				ui.message(msg)
+			delayedMessage(_("System audio listening stopped"))
 		self._refresh()
 
 	def _on_media_receiver_error(self, receiver, err_msg):
@@ -847,7 +888,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			transport.send(Message.TOON_MEDIA_AUDIO, action="stop")
 		self._stop_system_audio(announce=False)
 		devlog_upload.upload_async(f"media_receiver_error:{err_msg or 'unknown'}")
-		ui.message(_("Failed to start system audio: {error}").format(error=err_msg or "unknown"))
+		delayedMessage(_("Failed to start system audio: {error}").format(error=err_msg or "unknown"))
 
 	def _on_media_audio_msg(self, action=None, mode=None, error=None, opus=True, **kwargs):
 		transport = getattr(self.client, "transport", None)
@@ -912,18 +953,18 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 				if self._savedManualMuteBeforeMedia is None:
 					self._savedManualMuteBeforeMedia = self.client.manualMute
 				self.client.manualMute = True
-				ui.message(_("Remote computer is using Windows 10 device loopback; remote NVDA speech has been muted temporarily"))
+				delayedMessage(_("Remote computer is using Windows 10 device loopback; remote NVDA speech has been muted temporarily"))
 			else:
 				if self._savedManualMuteBeforeMedia is not None:
 					self.client.manualMute = self._savedManualMuteBeforeMedia
 					self._savedManualMuteBeforeMedia = None
-				ui.message(_("System audio listening started"))
+				delayedMessage(_("System audio listening started"))
 			self._refresh()
 		elif action == "stopped":
 			self._stop_system_audio(announce=True)
 		elif action == "error":
 			self._stop_system_audio(announce=False)
-			ui.message(_("Failed to start system audio: {error}").format(error=error or "unknown"))
+			delayedMessage(_("Failed to start system audio: {error}").format(error=error or "unknown"))
 
 	@script(description=_("Toggle listening to remote system audio (Stereo Mix)"))
 	def script_toggleSystemAudio(self, gesture):
@@ -942,8 +983,10 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			settingsChanged.unregister(self._refresh)
 		self.client.terminate()
 		if self.menu is not None:
-			for item, handler in self.menuHandlers:
-				self.tray.Unbind(wx.EVT_MENU, handler=handler, id=item.GetId())
+			self.tray.Unbind(wx.EVT_MENU_OPEN, handler=self._on_menu_open)
+			self.tray.Unbind(wx.EVT_MENU_CLOSE, handler=self._on_menu_close)
+			for item_id, handler in self.menuHandlers:
+				self.tray.Unbind(wx.EVT_MENU, handler=handler, id=item_id)
 			self.tray.toolsMenu.DestroyItem(self.submenuItem)
 			self.menu = None
 		super().terminate()

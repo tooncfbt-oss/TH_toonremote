@@ -16,13 +16,15 @@ Two packages are available and interoperate seamlessly across versions:
 
 Each key can be used by only one pair of computers at a time. Standard connections enable remote control, clipboard sharing, two-way microphone, and file transfer.
 
-Press `Alt+NVDA+Tab` on the controller to switch control between your computer and the remote computer. To use TH Toon Remote on the Windows secure desktop, copy NVDA's saved settings to secure screens from General settings on the controlled computer. Sending `Control+Alt+Delete` requires an installed copy of NVDA on the target computer.
+Press `Windows+F11` on the controller to switch control between your computer and the remote computer. To use TH Toon Remote on the Windows secure desktop, copy NVDA's saved settings to secure screens from General settings on the controlled computer. Sending `Control+Alt+Delete` requires an installed copy of NVDA on the target computer.
+
+The **Tools > TH Toon Remote** menu only shows commands that are usable in the current state; unavailable items are hidden instead of cluttering screen-reader navigation.
 
 ## Keyboard shortcuts
 
 - `Alt+NVDA+Page Up` or `Alt+NVDA+R`: Open Connect dialog
 - `Alt+NVDA+Page Down`: Disconnect
-- `Alt+NVDA+Tab`: Switch control between local and remote computers
+- `Windows+F11`: Switch control between local and remote computers
 - `Alt+NVDA+M`: Mute or unmute your microphone
 - `Alt+NVDA+U`: Mute or unmute the other computer's microphone locally
 - `Alt+NVDA+Home`: Mute or unmute remote NVDA speech
@@ -45,13 +47,13 @@ In **Tools > TH Toon Remote**, the controller can toggle **Listen to system audi
 
 ## File transfer and encryption
 
-Either computer can send files up to **5 GB** over P2P (or via relay fallback). The receiver is always asked to confirm before any data is sent. In the transfer window, press `Space` for progress and `Escape` to cancel.
+Either computer can send files up to **5 GB** over P2P (or via relay fallback). The receiver is always asked to confirm before any data is sent. When microphone voice or system audio is active during a P2P transfer, chunks are automatically paced so audio stays smooth without stuttering. In the transfer window, press `Space` for progress and `Escape` to cancel.
 
 Microphone audio, Stereo Mix system audio, and file contents are encrypted end-to-end with **AES-256-GCM** using separate derived keys (`PBKDF2-HMAC-SHA256`) from your connection key. The connection key itself is hashed one-way into a room name and never sent in plain text to the relay. Use a long, hard-to-guess key.
 
 ## Options, debug log, and updates
 
-Open **Options...** in the TH Toon Remote menu to switch between Thai (default) and English, configure auto-connect, and adjust microphone or announcement preferences. Use **Copy debug log** in the menu to copy diagnostic logs from `%TEMP%\TH_toonremote_debug.log`.
+Open **Options...** in the TH Toon Remote menu to switch between Thai (default) and English, configure auto-connect, and adjust microphone or announcement preferences. Use **Copy debug log** or **Send debug log to developer...** in the menu to inspect or report diagnostics from `%TEMP%\TH_toonremote_debug.log`. After a successful upload to the developer, the local debug log file is deleted automatically.
 
 TH Toon Remote checks for updates automatically via Cloudflare Workers (using separate channels for 64-bit and 32-bit NVDA), or you can click **Check for update** in Options at any time.
 

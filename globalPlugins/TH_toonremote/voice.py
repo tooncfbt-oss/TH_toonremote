@@ -648,6 +648,7 @@ class Voice:
 		self._logged_decrypt_fail = False
 		self.tx_count = 0
 		self.rx_count = 0
+		self.last_rx_ts: float = 0.0
 		out = "controller_to_controlled" if controller else "controlled_to_controller"
 		incoming = "controlled_to_controller" if controller else "controller_to_controlled"
 		self.threads = [
@@ -663,7 +664,13 @@ class Voice:
 		self.stop_event.set()
 		with self.ws_lock:
 			for ws in list(self.active_sockets):
-				ws.close()
+				ws.close(nonblocking=True)
+
+	def is_audio_flowing(self, window: float = 2.0) -> bool:
+		"""True while local mic is unmuted or peer voice packets arrived within `window` seconds."""
+		if not self.muted.is_set():
+			return True
+		return self.last_rx_ts > 0.0 and (time.monotonic() - self.last_rx_ts) < window
 
 	def set_muted(self, muted):
 		state = bool(muted)
@@ -730,7 +737,8 @@ class Voice:
 
 	def _connect_loop(self, capture, stream, cipher, codec, device, jitter, playout):
 		delay = 0.5
-		url = f"{self.relay_url}/ws/voice?room={self.room}&stream={stream}"
+		role = "send" if capture else "recv"
+		url = f"{self.relay_url}/ws/voice?room={self.room}&stream={stream}&role={role}"
 		seq_counter = [time.time_ns() // 1000]
 		while not self.stop_event.is_set():
 			started = time.monotonic()
@@ -770,6 +778,7 @@ class Voice:
 			plain = cipher.open(seq, data[_SEQ_STRUCT.size:])
 			if plain is not None:
 				self.rx_count += 1
+				self.last_rx_ts = time.monotonic()
 				if not self._logged_p2p_rx:
 					self._logged_p2p_rx = True
 					self.log.info("TH Toon Remote voice receiving via P2P")
@@ -888,6 +897,7 @@ class Voice:
 						plain = cipher.open(seq, data[_SEQ_STRUCT.size:])
 						if plain is not None:
 							self.rx_count += 1
+							self.last_rx_ts = time.monotonic()
 							if not logged_rx:
 								logged_rx = True
 								self.log.info("TH Toon Remote voice %s receiving via WSS", stream)

@@ -28,11 +28,45 @@ def dlog(component: str, message: str) -> None:
 			pass
 
 
-def read_tail(lines: int = 200) -> str:
+def read_tail_with_size(lines: int = 200) -> tuple[str, int]:
+	"""Atomically return (tail_text, file_byte_size) so concurrent writes are never lost on clear()."""
 	with _lock:
 		try:
+			size = os.path.getsize(LOG_PATH)
 			with open(LOG_PATH, "r", encoding="utf-8", errors="replace") as f:
 				all_lines = f.readlines()
-			return "".join(all_lines[-lines:])
+			return "".join(all_lines[-lines:]), size
 		except OSError:
-			return ""
+			return "", 0
+
+
+def read_tail(lines: int = 200) -> str:
+	text, _size = read_tail_with_size(lines)
+	return text
+
+
+def clear(uploaded_bytes: int | None = None) -> bool:
+	"""Remove uploaded portion of the debug log file.
+
+	When `uploaded_bytes` is provided, any bytes appended while the upload was in flight are preserved
+	instead of being deleted. True if removed, truncated, or already absent.
+	"""
+	with _lock:
+		try:
+			if uploaded_bytes is None:
+				os.remove(LOG_PATH)
+				return True
+			cur_size = os.path.getsize(LOG_PATH)
+			if cur_size <= uploaded_bytes:
+				os.remove(LOG_PATH)
+				return True
+			with open(LOG_PATH, "rb") as f:
+				f.seek(uploaded_bytes)
+				remainder = f.read()
+			with open(LOG_PATH, "wb") as f:
+				f.write(remainder)
+			return True
+		except FileNotFoundError:
+			return True
+		except OSError:
+			return False

@@ -54,9 +54,19 @@ class DevLogUploadTests(unittest.TestCase):
 
 	def test_auto_upload_cooldown(self):
 		dl._last_auto_ts = 0.0
+		dl._last_auto_fail_ts = 0.0
+		dl._auto_in_flight = False
 		self.assertTrue(dl._can_send_auto(1000.0))
+		# Checking cooldown does not consume it before upload finishes.
+		self.assertTrue(dl._can_send_auto(1001.0))
+		dl._record_auto_result(True, now=1000.0)
 		self.assertFalse(dl._can_send_auto(1200.0))
 		self.assertTrue(dl._can_send_auto(1601.0))
+		# Failure triggers a short 60s backoff instead of burning the 10-minute cooldown.
+		dl._last_auto_ts = 0.0
+		dl._record_auto_result(False, now=2000.0)
+		self.assertFalse(dl._can_send_auto(2030.0))
+		self.assertTrue(dl._can_send_auto(2061.0))
 
 	def test_upload_async_manual_posts_scrubbed_payload(self):
 		posted = []
@@ -103,6 +113,64 @@ class DevLogUploadTests(unittest.TestCase):
 		self.assertFalse(dl.is_duplicate_manual(with_new_event, now=150.0))
 
 		self.assertTrue(dl.is_duplicate_manual("2026-12-19 09:52:43.163 [devlog] uploaded ok", now=150.0))
+
+	def test_clear_log_on_success_and_keep_on_failure(self):
+		debuglog.dlog("plugin", "sample event")
+		self.assertTrue(os.path.isfile(debuglog.LOG_PATH))
+
+		done_fail = __import__("threading").Event()
+		with patch.object(dl, "_post_json", side_effect=OSError("offline")):
+			queued = dl.upload_async(
+				"manual",
+				manual=True,
+				relay_url="wss://relay.example",
+				log_text="sample event",
+				on_done=lambda _ok: done_fail.set(),
+			)
+			self.assertTrue(queued)
+			self.assertTrue(done_fail.wait(2.0))
+		self.assertTrue(os.path.isfile(debuglog.LOG_PATH))
+
+		done_ok = __import__("threading").Event()
+		with patch.object(dl, "_post_json", return_value=None):
+			queued = dl.upload_async(
+				"manual",
+				manual=True,
+				relay_url="wss://relay.example",
+				log_text="sample event",
+				on_done=lambda _ok: done_ok.set(),
+			)
+			self.assertTrue(queued)
+			self.assertTrue(done_ok.wait(2.0))
+		self.assertFalse(os.path.exists(debuglog.LOG_PATH))
+		self.assertTrue(debuglog.clear())  # idempotent when already deleted
+
+	def test_clear_preserves_bytes_appended_after_snapshot(self):
+		debuglog.dlog("plugin", "before-upload")
+		text, snap_size = debuglog.read_tail_with_size(100)
+		self.assertIn("before-upload", text)
+		self.assertGreater(snap_size, 0)
+		debuglog.dlog("plugin", "during-upload")
+		self.assertTrue(debuglog.clear(uploaded_bytes=snap_size))
+		self.assertTrue(os.path.isfile(debuglog.LOG_PATH))
+		remaining = debuglog.read_tail(100)
+		self.assertNotIn("before-upload", remaining)
+		self.assertIn("during-upload", remaining)
+
+	def test_upload_async_skips_empty_or_noise_only_log(self):
+		with patch.object(dl, "_post_json") as mock_post:
+			self.assertFalse(dl.upload_async("manual", manual=True, relay_url="wss://relay.example", log_text=""))
+			self.assertFalse(
+				dl.upload_async(
+					"manual",
+					manual=True,
+					relay_url="wss://relay.example",
+					log_text="2026-12-20 10:00:00.000 [devlog] uploaded ok\n2026-12-20 10:00:01.000 [test] noise",
+				)
+			)
+			self.assertEqual(mock_post.call_count, 0)
+			self.assertFalse(dl._manual_in_flight)
+			self.assertFalse(dl._auto_in_flight)
 
 
 if __name__ == "__main__":

@@ -140,6 +140,8 @@ class RemoteClient:
 					ui.message(_("This key is already in use. Choose another key."))
 				return
 		self.joined = True
+		if self.session is not None:
+			self.session.handleChannelJoined(channel, clients)
 		self.onStateChanged()
 		self._report(None)
 		if not self.secureDesktop:
@@ -213,9 +215,22 @@ class RemoteClient:
 	def _connectionFailed(self, transport):
 		if transport is not self.transport or transport.successfulConnects or self.secureDesktop:
 			return
+		kind = getattr(transport, "lastConnectErrorKind", "")
+		attempts = getattr(transport, "connectAttempts", 1)
+		if kind == "network" and attempts < 3:
+			# Let ConnectorThread retry transient network/DNS/edge blips automatically within attemptTimer
+			return
+		if kind == "tls":
+			message = _("Unable to verify the server security certificate. Check Windows time, Windows Updates, or antivirus HTTPS scanning.")
+		elif kind == "http_429":
+			message = _("This connection key room is busy or full. Please try again in a moment or use another key.")
+		elif kind == "http_403":
+			message = _("Connection was blocked by the server or network firewall (HTTP 403).")
+		else:
+			message = _("Unable to connect to the TH Toon Remote server.")
 		self.disconnect(silent=True, keepResult=True)
-		if not self._report(_("Unable to connect to the TH Toon Remote server.")):
-			ui.message(_("Unable to connect to the TH Toon Remote server."))
+		if not self._report(message):
+			compat.delayedMessage(message)
 
 	def _connectionLost(self, transport):
 		if transport is not self.transport:
@@ -349,7 +364,7 @@ class RemoteClient:
 				return False
 		if not self.isConnected() or not self.session.connectedFollowersCount:
 			# still in control mode but the controlled computer is not here (connection dropped, option off):
-			# the key goes nowhere; Alt+NVDA+Tab (a local script, above) still switches back to this computer
+			# the key goes nowhere; Windows+F11 (a local script, above) still switches back to this computer
 			return False
 		if pressed:
 			self.forwarded[keyCode] = scanCode

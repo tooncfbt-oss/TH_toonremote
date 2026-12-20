@@ -163,6 +163,46 @@ class P2PTests(unittest.TestCase):
 			peer_a.close()
 			peer_b.close()
 
+	def test_p2p_transfer_paces_chunks_when_audio_active(self):
+		from unittest.mock import patch
+		import transfer
+
+		class FakePeer:
+			def __init__(self, rx_queue):
+				self.rx_queue = rx_queue
+				self.sent_sizes = []
+				self.total = 0
+
+			def file_buffered_amount(self):
+				return 0
+
+			def send_file_binary(self, payload):
+				data_len = len(payload) - transfer._OFFSET_STRUCT.size
+				self.sent_sizes.append(data_len)
+				self.total += data_len
+				self.rx_queue.put(f'{{"type":"ack","offset":{self.total}}}')
+				return True
+
+			def send_file_text(self, text):
+				if '"done"' in text:
+					self.rx_queue.put('{"type":"complete"}')
+				return True
+
+		for active, expected_max in ((True, transfer.AUDIO_CHUNK_SIZE), (False, transfer.CHUNK_SIZE)):
+			q: Queue = Queue()
+			q.put('{"type":"ready"}')
+			peer = FakePeer(q)
+			data = os.urandom(100_000)
+			offer = Offer("c" * 32, "p2p", "clip.bin", len(data), os.urandom(16).hex(), os.urandom(8).hex())
+			import io
+			with patch.object(transfer, "sleep") as mock_sleep:
+				P2PTransferClient(peer, q, audio_active=lambda a=active: a).upload(io.BytesIO(data), offer, "sec")
+			self.assertLessEqual(max(peer.sent_sizes), expected_max)
+			if active:
+				self.assertGreater(mock_sleep.call_count, 0)
+			else:
+				self.assertEqual(mock_sleep.call_count, 0)
+
 
 if __name__ == "__main__":
 	unittest.main()

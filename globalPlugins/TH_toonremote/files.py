@@ -197,7 +197,7 @@ class Files:
 	The server deletes the file as soon as its last byte has been read; both sides also delete on any failure.
 	"""
 
-	def __init__(self, transport, switch_to_local, has_peer, allowed=lambda: True, secret="", block_remote=lambda on: None, relay_url="", room="", get_p2p=lambda: None, get_p2p_queue=lambda: None):
+	def __init__(self, transport, switch_to_local, has_peer, allowed=lambda: True, secret="", block_remote=lambda on: None, relay_url="", room="", get_p2p=lambda: None, get_p2p_queue=lambda: None, audio_active=lambda: False):
 		# block_remote(True) while the "receive this file?" question is open: only the person at this computer
 		# may answer it, so the controller's key presses are dropped meanwhile
 		self.block_remote = block_remote
@@ -207,6 +207,7 @@ class Files:
 		self.room = room
 		self.get_p2p = get_p2p
 		self.get_p2p_queue = get_p2p_queue
+		self.audio_active = audio_active
 		self.transport = transport
 		self.switch_to_local = switch_to_local
 		self.has_peer = has_peer
@@ -349,9 +350,11 @@ class Files:
 		p2p = self.get_p2p()
 		p2p_queue = self.get_p2p_queue()
 		if p2p is not None and p2p.is_file_ready and p2p_queue is not None:
+			mode = "p2p"
 			job.mode_label = _("direct P2P")
-			client = P2PTransferClient(p2p, p2p_queue)
+			client = P2PTransferClient(p2p, p2p_queue, audio_active=self.audio_active)
 		else:
+			mode = "ws-relay"
 			job.mode_label = _("via server")
 			client = WSTransferClient(self.relay_url, self.room, job.reservation)
 		try:
@@ -359,7 +362,7 @@ class Files:
 				if job.cancel.is_set():
 					raise Cancelled()
 				import os
-				offer = Offer(job.reservation, "ws", job.name, job.size, os.urandom(16).hex(), os.urandom(8).hex())
+				offer = Offer(job.reservation, mode, job.name, job.size, os.urandom(16).hex(), os.urandom(8).hex())
 				wx.CallAfter(self._ready, job, offer)
 				client.upload(
 					file, offer, self.secret, cancel=job.cancel,
@@ -459,16 +462,23 @@ class Files:
 		job.phase = "download"
 		self._thread(self._download, job)
 
-	def _download(self, job):
+	def _select_download_client(self, offer):
 		p2p = self.get_p2p()
 		p2p_queue = self.get_p2p_queue()
-		if p2p is not None and p2p.is_file_ready and p2p_queue is not None:
-			job.mode_label = _("direct P2P")
-			client = P2PTransferClient(p2p, p2p_queue)
-		else:
-			job.mode_label = _("via server")
-			client = WSTransferClient(self.relay_url, self.room, job.reservation)
+		p2p_ready = p2p is not None and p2p.is_file_ready and p2p_queue is not None
+		# Honor the sender's chosen transport tag so a P2P transition mid-handshake cannot mismatch channels.
+		# Legacy peers send down="ws", which keeps the automatic fallback behavior.
+		if offer.down == "p2p":
+			if not p2p_ready:
+				raise TransferError("p2p_disconnected")
+			return _("direct P2P"), P2PTransferClient(p2p, p2p_queue)
+		if offer.down == "ws-relay" or not p2p_ready:
+			return _("via server"), WSTransferClient(self.relay_url, self.room, offer.id)
+		return _("direct P2P"), P2PTransferClient(p2p, p2p_queue)
+
+	def _download(self, job):
 		try:
+			job.mode_label, client = self._select_download_client(job.offer)
 			result = client.download(
 				job.offer, downloads_folder(), self.secret, cancel=job.cancel,
 				progress=lambda count: setattr(job, "count", count),

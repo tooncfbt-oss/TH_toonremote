@@ -20,12 +20,15 @@ except ImportError:
 
 AGENT = {"User-Agent": "NVDA-TH_toonremote", "Content-Type": "application/json"}
 AUTO_COOLDOWN_SECONDS = 600.0  # at most 1 automatic upload per 10 minutes
+AUTO_FAILURE_BACKOFF_SECONDS = 60.0  # short backoff after a failed auto upload
 MANUAL_DUP_COOLDOWN_SECONDS = 300.0  # suppress identical manual re-uploads for 5 minutes
 MAX_LOG_CHARS = 30_000
 DEFAULT_RELAY_URL = "wss://th-toonremote-relay.toon-nsw.workers.dev"
 
 _state_lock = threading.Lock()
 _last_auto_ts = 0.0
+_last_auto_fail_ts = 0.0
+_auto_in_flight = False
 _last_manual_hash = ""
 _last_manual_ts = 0.0
 _manual_in_flight = False
@@ -130,12 +133,25 @@ def build_payload(reason: str, log_text: str | None = None) -> dict[str, object]
 
 
 def _can_send_auto(now: float) -> bool:
-	global _last_auto_ts
 	with _state_lock:
+		if _auto_in_flight:
+			return False
 		if _last_auto_ts and (now - _last_auto_ts) < AUTO_COOLDOWN_SECONDS:
 			return False
-		_last_auto_ts = now
+		if _last_auto_fail_ts and (now - _last_auto_fail_ts) < AUTO_FAILURE_BACKOFF_SECONDS:
+			return False
 		return True
+
+
+def _record_auto_result(ok: bool, now: float | None = None) -> None:
+	global _last_auto_ts, _last_auto_fail_ts
+	cur = time.monotonic() if now is None else now
+	with _state_lock:
+		if ok:
+			_last_auto_ts = cur
+			_last_auto_fail_ts = 0.0
+		else:
+			_last_auto_fail_ts = cur
 
 
 def _post_json(url: str, payload: dict[str, object], timeout: float = 15.0) -> None:
@@ -151,9 +167,11 @@ def upload_async(
 	manual: bool = False,
 	relay_url: str | None = None,
 	log_text: str | None = None,
+	uploaded_bytes: int | None = None,
 	on_done=None,
 ) -> bool:
 	"""Queue a background upload of scrubbed diagnostic logs. Never blocks the UI thread."""
+	global _manual_in_flight, _auto_in_flight
 	if not manual:
 		try:
 			from .remote.configuration import getRemoteConfig
@@ -163,7 +181,8 @@ def upload_async(
 			if relay_url is None:
 				relay_url = cfg["relayUrl"]
 		except Exception:
-			pass
+			# Fail-closed so autoSendDevLog=False is never bypassed on config read error.
+			return False
 		if not _can_send_auto(time.monotonic()):
 			return False
 	elif relay_url is None:
@@ -174,30 +193,52 @@ def upload_async(
 			relay_url = DEFAULT_RELAY_URL
 
 	url = endpoint_url(relay_url)
-	payload = build_payload(reason, log_text=log_text)
+	snap_bytes = uploaded_bytes
+	if log_text is None:
+		raw_text, snap_bytes = debuglog.read_tail_with_size(300)
+		payload = build_payload(reason, log_text=raw_text)
+	else:
+		payload = build_payload(reason, log_text=log_text)
 	fp = compute_fingerprint(str(payload["log_text"]))
-	if manual:
-		global _manual_in_flight
-		with _state_lock:
+	if not fp:
+		return False
+	with _state_lock:
+		if manual:
 			if _manual_in_flight:
 				return False
 			_manual_in_flight = True
+		else:
+			cur = time.monotonic()
+			if _auto_in_flight:
+				return False
+			if _last_auto_ts and (cur - _last_auto_ts) < AUTO_COOLDOWN_SECONDS:
+				return False
+			if _last_auto_fail_ts and (cur - _last_auto_fail_ts) < AUTO_FAILURE_BACKOFF_SECONDS:
+				return False
+			_auto_in_flight = True
 
 	def _worker():
-		global _manual_in_flight
+		global _manual_in_flight, _auto_in_flight
 		ok = False
 		try:
 			_post_json(url, payload)
 			ok = True
 			if manual:
 				_record_manual_sent(fp)
-			debuglog.dlog("devlog", f"uploaded reason={reason} manual={manual} bytes={len(str(payload['log_text']))}")
+			else:
+				_record_auto_result(True)
+			# Remove only bytes that were part of this snapshot; keep newer events appended during upload.
+			debuglog.clear(uploaded_bytes=snap_bytes)
 		except Exception as exc:
+			if not manual:
+				_record_auto_result(False)
 			debuglog.dlog("devlog", f"upload_failed reason={reason} err={type(exc).__name__}: {exc}")
 		finally:
-			if manual:
-				with _state_lock:
+			with _state_lock:
+				if manual:
 					_manual_in_flight = False
+				else:
+					_auto_in_flight = False
 		if on_done is not None:
 			on_done(ok)
 

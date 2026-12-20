@@ -8,6 +8,7 @@ import wx
 
 from . import debuglog
 from .i18n import tr as _
+from .remote.compat import delayedMessage
 from .remote.configuration import getRemoteConfig
 from .remote.connectionInfo import ConnectionMode, Privacy
 import ui
@@ -228,14 +229,14 @@ class ToonRemoteSettingsPanel(SettingsPanel):
 	def _on_open_log(self, event):
 		import os
 		if not os.path.isfile(debuglog.LOG_PATH):
-			ui.message(_("No debug log has been created yet."))
+			delayedMessage(_("No debug log has been created yet."))
 			return
 		os.startfile(debuglog.LOG_PATH)
 
 	def _on_check_update(self, event):
 		from . import updater
 
-		ui.message(_("Checking for updates..."))
+		delayedMessage(_("Checking for updates..."))
 		updater.check_in_background(manual=True)
 
 	def _update_group(self):
@@ -249,10 +250,20 @@ class ToonRemoteSettingsPanel(SettingsPanel):
 		self._sendLayoutUpdatedEvent()
 
 	def isValid(self):
+		from urllib.parse import urlparse
 		url = self.relayUrl.GetValue().strip()
-		if not (url.startswith("wss://") or url.startswith("ws://")):
+		parsed = urlparse(url)
+		valid = (
+			parsed.scheme.lower() in ("ws", "wss")
+			and bool(parsed.hostname)
+			and not parsed.query
+			and not parsed.fragment
+			and "/ws/" not in (parsed.path or "").lower()
+			and not (parsed.path or "").lower().rstrip("/").endswith("/ws")
+		)
+		if not valid:
 			gui.messageBox(
-				_("Relay server URL must start with wss:// or ws://."),
+				_("Relay server URL must be a valid ws:// or wss:// address (without /ws/ path or query string)."),
 				_("Invalid relay URL"),
 				wx.OK | wx.ICON_ERROR,
 				parent=self,

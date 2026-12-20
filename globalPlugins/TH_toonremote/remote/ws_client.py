@@ -9,7 +9,8 @@ import ssl
 import struct
 import threading
 import time
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
+import urllib.request
 
 OPCODE_CONT = 0x0
 OPCODE_TEXT = 0x1
@@ -19,10 +20,24 @@ OPCODE_PING = 0x9
 OPCODE_PONG = 0xA
 
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+DEFAULT_USER_AGENT = "NVDA-TH_toonremote"
 
 
 class WebSocketError(OSError):
 	"""Raised on WebSocket protocol or handshake errors."""
+
+	def __init__(
+		self,
+		message: str = "",
+		*,
+		status_code: int | None = None,
+		cf_ray: str = "",
+		cf_mitigated: str = "",
+	) -> None:
+		super().__init__(message)
+		self.status_code = status_code
+		self.cf_ray = cf_ray
+		self.cf_mitigated = cf_mitigated
 
 
 class WebSocketClosed(WebSocketError):
@@ -39,6 +54,103 @@ def _mask_bytes(data: bytes, mask: bytes) -> bytes:
 	mask_repeated = mask * (len(padded) // 4)
 	masked_int = int.from_bytes(padded, "big") ^ int.from_bytes(mask_repeated, "big")
 	return masked_int.to_bytes(len(padded), "big")[:n]
+
+
+def _format_host(host: str) -> str:
+	return f"[{host}]" if ":" in host and not host.startswith("[") else host
+
+
+def _connect_tcp(host: str, port: int, timeout: float) -> socket.socket:
+	"""Connect over TCP with a capped per-address timeout so dead IPv6 records fall back quickly to IPv4."""
+	deadline = time.monotonic() + max(0.5, timeout)
+	infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+	if not infos:
+		raise OSError(f"No addresses found for {host}:{port}")
+	last_err: OSError | None = None
+	multiple = len(infos) > 1
+	for family, socktype, proto, _canonname, sockaddr in infos:
+		remaining = deadline - time.monotonic()
+		if remaining <= 0:
+			break
+		per_timeout = min(2.5, remaining) if multiple else remaining
+		s = socket.socket(family, socktype, proto)
+		try:
+			s.settimeout(per_timeout)
+			s.connect(sockaddr)
+			s.settimeout(timeout)
+			return s
+		except OSError as err:
+			last_err = err
+			try:
+				s.close()
+			except OSError:
+				pass
+	if last_err is not None:
+		raise last_err
+	raise TimeoutError(f"Timed out connecting to {host}:{port}")
+
+
+def _resolve_proxy(host: str, use_tls: bool) -> str | None:
+	"""Return Windows/system HTTP proxy URL for `host`, or None if direct."""
+	try:
+		if urllib.request.proxy_bypass(host):
+			return None
+		proxies = urllib.request.getproxies()
+	except Exception:
+		return None
+	if use_tls:
+		return proxies.get("https") or proxies.get("all") or None
+	return proxies.get("http") or proxies.get("all") or None
+
+
+def _open_proxy_tunnel(proxy_url: str, target_host: str, target_port: int, timeout: float) -> socket.socket:
+	"""Open an HTTP CONNECT tunnel through `proxy_url` to `(target_host, target_port)`."""
+	raw_url = proxy_url if "://" in proxy_url else f"http://{proxy_url}"
+	p = urlparse(raw_url)
+	if not p.hostname:
+		raise WebSocketError(f"Invalid proxy URL: {proxy_url}")
+	proxy_port = p.port or (443 if p.scheme == "https" else 80)
+	sock = _connect_tcp(p.hostname, proxy_port, timeout)
+	try:
+		sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+		if p.scheme == "https":
+			pctx = ssl.create_default_context()
+			pctx.minimum_version = ssl.TLSVersion.TLSv1_2
+			sock = pctx.wrap_socket(sock, server_hostname=p.hostname)
+		host_fmt = _format_host(target_host)
+		lines = [
+			f"CONNECT {host_fmt}:{target_port} HTTP/1.1",
+			f"Host: {host_fmt}:{target_port}",
+			f"User-Agent: {DEFAULT_USER_AGENT}",
+			"Proxy-Connection: Keep-Alive",
+		]
+		if p.username is not None:
+			creds = f"{unquote(p.username)}:{unquote(p.password or '')}".encode("utf-8")
+			token = base64.b64encode(creds).decode("ascii")
+			lines.append(f"Proxy-Authorization: Basic {token}")
+		lines.extend(["", ""])
+		sock.sendall("\r\n".join(lines).encode("ascii"))
+
+		buf = bytearray()
+		while b"\r\n\r\n" not in buf:
+			chunk = sock.recv(4096)
+			if not chunk:
+				raise WebSocketError("Proxy closed connection during CONNECT handshake")
+			buf += chunk
+			if len(buf) > 16384:
+				raise WebSocketError("Proxy CONNECT response too large")
+		status_line = bytes(buf).partition(b"\r\n")[0].decode("latin-1")
+		parts = status_line.split(" ", 2)
+		code = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else None
+		if code != 200:
+			raise WebSocketError(f"Proxy CONNECT failed: {status_line}", status_code=code)
+		return sock
+	except BaseException:
+		try:
+			sock.close()
+		except OSError:
+			pass
+		raise
 
 
 class WebSocketClient:
@@ -72,7 +184,11 @@ class WebSocketClient:
 		if parsed.query:
 			path = f"{path}?{parsed.query}"
 
-		raw_sock = socket.create_connection((host, port), timeout=timeout)
+		proxy_url = _resolve_proxy(host, use_tls)
+		if proxy_url:
+			raw_sock = _open_proxy_tunnel(proxy_url, host, port, timeout)
+		else:
+			raw_sock = _connect_tcp(host, port, timeout)
 		try:
 			raw_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
 			if hasattr(socket, "SIO_KEEPALIVE_VALS"):
@@ -96,7 +212,8 @@ class WebSocketClient:
 		try:
 			key_bytes = os.urandom(16)
 			ws_key = base64.b64encode(key_bytes).decode("ascii")
-			host_header = host if (use_tls and port == 443) or (not use_tls and port == 80) else f"{host}:{port}"
+			host_fmt = _format_host(host)
+			host_header = host_fmt if (use_tls and port == 443) or (not use_tls and port == 80) else f"{host_fmt}:{port}"
 			req_lines = [
 				f"GET {path} HTTP/1.1",
 				f"Host: {host_header}",
@@ -105,9 +222,14 @@ class WebSocketClient:
 				f"Sec-WebSocket-Key: {ws_key}",
 				"Sec-WebSocket-Version: 13",
 			]
+			has_ua = False
 			if headers:
 				for k, v in headers.items():
+					if k.lower() == "user-agent":
+						has_ua = True
 					req_lines.append(f"{k}: {v}")
+			if not has_ua:
+				req_lines.append(f"User-Agent: {DEFAULT_USER_AGENT}")
 			req_lines.append("")
 			req_lines.append("")
 			sock.sendall("\r\n".join(req_lines).encode("ascii"))
@@ -125,14 +247,28 @@ class WebSocketClient:
 			lines = header_bytes.decode("latin-1").split("\r\n")
 			status_line = lines[0]
 			parts = status_line.split(" ", 2)
-			if len(parts) < 2 or parts[1] != "101":
-				raise WebSocketError(f"WebSocket handshake failed: {status_line}")
+			status_code = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else None
 
 			resp_headers: dict[str, str] = {}
 			for line in lines[1:]:
 				if ":" in line:
 					name, val = line.split(":", 1)
 					resp_headers[name.strip().lower()] = val.strip()
+
+			if status_code != 101:
+				cf_ray = resp_headers.get("cf-ray", "")
+				cf_mitigated = resp_headers.get("cf-mitigated", "")
+				detail = f"WebSocket handshake failed: {status_line}"
+				if cf_ray:
+					detail += f" cf_ray={cf_ray}"
+				if cf_mitigated:
+					detail += f" cf_mitigated={cf_mitigated}"
+				raise WebSocketError(
+					detail,
+					status_code=status_code,
+					cf_ray=cf_ray,
+					cf_mitigated=cf_mitigated,
+				)
 
 			expected_accept = base64.b64encode(
 				hashlib.sha1((ws_key + _WS_GUID).encode("ascii")).digest()
@@ -259,7 +395,44 @@ class WebSocketClient:
 			if fin:
 				return msg_opcode, b"".join(fragments)
 
-	def close(self) -> None:
+	def close(self, *, nonblocking: bool = False) -> None:
+		if nonblocking:
+			if self._closed:
+				return
+			self._closed = True
+			acquired = self._send_lock.acquire(blocking=False)
+			if acquired:
+				try:
+					try:
+						self.sock.settimeout(0.1)
+						mask = os.urandom(4)
+						self.sock.sendall(b"\x88\x80" + mask)
+					except OSError:
+						pass
+					try:
+						self.sock.shutdown(socket.SHUT_RDWR)
+					except OSError:
+						pass
+					try:
+						self.sock.close()
+					except OSError:
+						pass
+				finally:
+					self._send_lock.release()
+			else:
+				def _teardown() -> None:
+					try:
+						self.sock.shutdown(socket.SHUT_RDWR)
+					except OSError:
+						pass
+					try:
+						self.sock.close()
+					except OSError:
+						pass
+
+				threading.Thread(target=_teardown, name="TH Toon ws close", daemon=True).start()
+			return
+
 		with self._send_lock:
 			if self._closed:
 				return
