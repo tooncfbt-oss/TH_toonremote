@@ -3,6 +3,7 @@
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 import re
+from queue import Empty
 from threading import Event, Lock, Thread
 from time import monotonic
 from uuid import uuid4
@@ -11,8 +12,13 @@ import gui
 from logHandler import log
 import ui
 import wx
+try:
+	from speech.priorities import Spri
+except ImportError:
+	Spri = None
 
 from .i18n import tr as _
+from .remote.compat import delayedMessage
 from .remote.protocol import RemoteMessageType as Message
 from .transfer import Cancelled, MAX_P2P_SIZE, MAX_RELAY_SIZE, MAX_SIZE, Offer, P2PTransferClient, WSTransferClient, TransferError, downloads_folder, sanitize_name
 
@@ -148,7 +154,10 @@ class StatusDialog(wx.Dialog):
 		key = event.GetKeyCode()
 		if key == wx.WXK_SPACE:
 			self._update()
-			ui.message(self.text.GetValue())
+			if Spri is not None:
+				ui.message(self.text.GetValue(), speechPriority=Spri.NOW)
+			else:
+				ui.message(self.text.GetValue())
 		elif key == wx.WXK_ESCAPE:
 			self._confirm_cancel()
 
@@ -231,13 +240,13 @@ class Files:
 		if self.closed:
 			return False
 		if self.job is not None:
-			ui.message(_("A file is already being sent."))
+			delayedMessage(_("A file is already being sent."))
 			return False
 		if self.remote_busy:
-			ui.message(_("The other computer is sending a file. Try again when it has finished."))
+			delayedMessage(_("The other computer is sending a file. Try again when it has finished."))
 			return False
 		if not self.has_peer():
-			ui.message(_("No one else is connected"))
+			delayedMessage(_("No one else is connected"))
 			return False
 		return True
 
@@ -266,16 +275,16 @@ class Files:
 		try:
 			size = path.stat().st_size
 		except OSError:
-			ui.message(_("Unable to open the selected file."))
+			delayedMessage(_("Unable to open the selected file."))
 			return
 		p2p = self.get_p2p()
 		is_p2p = p2p is not None and p2p.is_file_ready
 		limit = MAX_P2P_SIZE if is_p2p else MAX_RELAY_SIZE
 		if size > limit:
 			if is_p2p:
-				ui.message(_("The file is larger than 5 GB."))
+				delayedMessage(_("The file is larger than 5 GB."))
 			else:
-				ui.message(_("The file is larger than 700 MB on server relay. Wait for direct P2P to send up to 5 GB."))
+				delayedMessage(_("The file is larger than 700 MB on server relay. Wait for direct P2P to send up to 5 GB."))
 			return
 		self.job = job = Job(path.name, size, uuid4().hex, "reserve", path=path)
 		self._send(Message.TOON_TRANSFER_BUSY, busy=True, reservation=job.reservation, node=self.node)
@@ -301,7 +310,7 @@ class Files:
 					reservation=job.reservation, target=job.target,
 				)
 				self._show_status(job, True)
-				ui.message(_("Waiting for the other computer to accept the file."))
+				delayedMessage(_("Waiting for the other computer to accept the file."))
 			return
 		if not _is_uuid(reservation):
 			return
@@ -345,11 +354,24 @@ class Files:
 		elif result == "cancelled":
 			self._abort(job, _("The other computer stopped receiving the file."))
 
+	def _drain_p2p_queue(self):
+		q = self.get_p2p_queue()
+		if q is None:
+			return
+		while True:
+			try:
+				q.get_nowait()
+			except Empty:
+				break
+			except Exception:
+				break
+
 	def _upload(self, job):
 		result = None
 		p2p = self.get_p2p()
 		p2p_queue = self.get_p2p_queue()
 		if p2p is not None and p2p.is_file_ready and p2p_queue is not None:
+			self._drain_p2p_queue()
 			mode = "p2p"
 			job.mode_label = _("direct P2P")
 			client = P2PTransferClient(p2p, p2p_queue, audio_active=self.audio_active)
@@ -400,7 +422,7 @@ class Files:
 			return
 		job.phase = "sent"
 		self._hide_status()
-		ui.message(_("File sent. Waiting for the other computer to finish receiving it."))
+		delayedMessage(_("File sent. Waiting for the other computer to finish receiving it."))
 
 	# ------------------------------------------------------------ receiver
 
@@ -479,6 +501,8 @@ class Files:
 	def _download(self, job):
 		try:
 			job.mode_label, client = self._select_download_client(job.offer)
+			if isinstance(client, P2PTransferClient):
+				self._drain_p2p_queue()
 			result = client.download(
 				job.offer, downloads_folder(), self.secret, cancel=job.cancel,
 				progress=lambda count: setattr(job, "count", count),
@@ -538,7 +562,7 @@ class Files:
 	def _user_cancel(self, job):
 		if self.job is not job or job.cancel.is_set():
 			return
-		ui.message(_("File transfer cancelled."))
+		delayedMessage(_("File transfer cancelled."))
 		if job.path is None and job.phase == "ready_wait":
 			# receiver, before any data: tell the sender at once
 			self._reply(job, "cancelled")
@@ -557,6 +581,7 @@ class Files:
 
 	def _finish(self, job, message=None):
 		self.job = None
+		self._drain_p2p_queue()
 		self._hide_status()
 		if self.reservation_timer is not None:
 			self.reservation_timer.Stop()
@@ -566,7 +591,7 @@ class Files:
 		if job.path is not None:
 			self._send(Message.TOON_TRANSFER_BUSY, busy=False, reservation=job.reservation, node=self.node)
 		if message:
-			ui.message(message)
+			delayedMessage(message)
 
 	def close(self):
 		if self.job is not None:

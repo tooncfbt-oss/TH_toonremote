@@ -34,21 +34,98 @@ def brailleExtension(name):
 # ones are used; here small stand-ins give the same register/unregister/notify behaviour.
 # ---------------------------------------------------------------------------------------------
 import threading
+import time
 
 import extensionPoints
 import ui
 import wx
 from logHandler import log
+try:
+	import core
+except ImportError:
+	core = None
+try:
+	import speech
+	from speech.commands import CallbackCommand
+except ImportError:
+	speech = None
+	CallbackCommand = None
+try:
+	from speech.priorities import Spri
+except ImportError:
+	Spri = None
 
 _patchLock = threading.Lock()
+_statusSpeechUntil = 0.0
+_statusSpeechSeq = 0
+_STATUS_DELAY_MS = 350
 
 
-def delayedMessage(text, *args, **kwargs):
-	"""ui.delayedMessage (NVDA 2025+): speak a message a moment later so it does not cut off other speech."""
-	real = getattr(ui, "delayedMessage", None)
-	if real is not None:
-		return real(text, *args, **kwargs)
-	wx.CallAfter(wx.CallLater, 700, ui.message, text)
+def _markStatusSpeech(text) -> None:
+	global _statusSpeechUntil
+	dur = max(1.5, min(5.0, len(str(text)) * 0.065 + 0.6))
+	_statusSpeechUntil = max(_statusSpeechUntil, time.monotonic() + dur)
+
+
+def clearStatusSpeech() -> None:
+	global _statusSpeechUntil
+	_statusSpeechUntil = 0.0
+
+
+def isStatusSpeechActive() -> bool:
+	"""True while a local status announcement is queued or being spoken (prevents remote CANCEL cutting it off)."""
+	return time.monotonic() < _statusSpeechUntil
+
+
+def delayedMessage(text, *args, wrap=None, **kwargs):
+	"""Speak a status message completely after dialog/menu focus settles, protected from remote CANCEL.
+
+	When `wrap` is provided (e.g. `FollowerSession.localOnly`), the utterance executes inside `wrap` at the
+	moment the timer fires so privacy hooks stay disabled during actual speech output.
+	"""
+	global _statusSpeechSeq
+	if not wx.IsMainThread():
+		wx.CallAfter(delayedMessage, text, *args, wrap=wrap, **kwargs)
+		return
+	priority = kwargs.pop("speechPriority", Spri.NOW if Spri is not None else None)
+	_statusSpeechSeq += 1
+	seq = _statusSpeechSeq
+	_markStatusSpeech(text)
+
+	def _clear():
+		if seq == _statusSpeechSeq:
+			clearStatusSpeech()
+
+	def _do_speak():
+		if priority is not None:
+			try:
+				ui.message(text, speechPriority=priority)
+			except TypeError:
+				ui.message(text)
+		else:
+			ui.message(text)
+		if speech is not None and CallbackCommand is not None:
+			try:
+				if priority is not None:
+					speech.speak([CallbackCommand(_clear)], priority=priority)
+				else:
+					speech.speak([CallbackCommand(_clear)])
+			except Exception:
+				pass
+
+	def _speak():
+		if (hasattr(wx, "GetApp") and wx.GetApp() is None) or (
+			core is not None and getattr(core, "_hasShutdownBeenTriggered", False)
+		):
+			_clear()
+			return
+		_markStatusSpeech(text)
+		if wrap is not None:
+			wrap(_do_speak)
+		else:
+			_do_speak()
+
+	wx.CallLater(_STATUS_DELAY_MS, _speak)
 
 
 try:

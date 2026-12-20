@@ -168,6 +168,8 @@ class P2PTests(unittest.TestCase):
 		import transfer
 
 		class FakePeer:
+			is_file_ready = True
+
 			def __init__(self, rx_queue):
 				self.rx_queue = rx_queue
 				self.sent_sizes = []

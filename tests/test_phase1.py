@@ -523,6 +523,8 @@ class TransportPongTimeoutTests(unittest.TestCase):
 		fake_remote.__path__ = [os.path.join(ADDON_PKG, "remote")]
 		fake_proto = types.ModuleType(f"{pkg_name}.remote.protocol")
 		fake_proto.RemoteMessageType = types.SimpleNamespace()
+		fake_compat = types.ModuleType(f"{pkg_name}.remote.compat")
+		fake_compat.delayedMessage = lambda *a, **kw: None
 		import transfer as transfer_mod
 		with patch.dict(sys.modules, {
 			"ui": fake_ui, "gui": fake_gui, "wx": fake_wx,
@@ -530,6 +532,7 @@ class TransportPongTimeoutTests(unittest.TestCase):
 			pkg_name: fake_pkg,
 			f"{pkg_name}.i18n": fake_i18n,
 			f"{pkg_name}.remote": fake_remote,
+			f"{pkg_name}.remote.compat": fake_compat,
 			f"{pkg_name}.remote.protocol": fake_proto,
 			f"{pkg_name}.transfer": transfer_mod,
 		}):
@@ -676,6 +679,298 @@ class TransportPongTimeoutTests(unittest.TestCase):
 		self.assertTrue(v.is_audio_flowing())
 		v.last_rx_ts = time.monotonic() - 10.0
 		self.assertFalse(v.is_audio_flowing())
+
+	def test_control_center_priority_mute_scope_and_return_local(self):
+		import importlib.util, pathlib, types
+		from unittest.mock import patch
+
+		# 1. compat.delayedMessage: main-thread marshalling, 350ms delay, Spri.NOW, and status protection window
+		spri_now = object()
+		calls = []
+		timers = []
+		is_main = [True]
+		fake_ui = types.SimpleNamespace(
+			message=lambda text, **kw: calls.append(("msg", text, kw)),
+		)
+		fake_wx = types.SimpleNamespace(
+			IsMainThread=lambda: is_main[0],
+			CallAfter=lambda fn, *a, **kw: calls.append(("callAfter", fn, a, kw)),
+			CallLater=lambda ms, fn, *a, **kw: timers.append((ms, fn, a, kw)),
+		)
+		fake_speech_mgr = types.SimpleNamespace(cancel=lambda: calls.append(("cancel",)))
+		spoken_cmds = []
+		fake_cb_cls = type("CallbackCommand", (), {"__init__": lambda self, fn: setattr(self, "fn", fn)})
+		fake_speech_cmds = types.SimpleNamespace(CallbackCommand=fake_cb_cls, BaseCallbackCommand=fake_cb_cls, _CancellableSpeechCommand=object)
+		fake_speech = types.SimpleNamespace(
+			_manager=fake_speech_mgr,
+			commands=fake_speech_cmds,
+			pauseSpeech=lambda sw: None,
+			speak=lambda seq, **kw: spoken_cmds.append((seq, kw)),
+		)
+		pkg_name = "_toon_cc_pkg"
+		fake_pkg = types.ModuleType(pkg_name)
+		fake_pkg.__path__ = [ADDON_PKG]
+		fake_remote = types.ModuleType(f"{pkg_name}.remote")
+		fake_remote.__path__ = [os.path.join(ADDON_PKG, "remote")]
+		fake_i18n = types.ModuleType(f"{pkg_name}.i18n")
+		fake_i18n.tr = lambda s: s
+		fake_cues = types.ModuleType(f"{pkg_name}.remote.cues")
+		fake_cues.clipboardReceived = lambda: None
+		fake_input = types.ModuleType(f"{pkg_name}.remote.input")
+		fake_input.BrailleInputGesture = object
+		fake_input.sendKey = lambda *a, **kw: None
+		fake_cfg_mod = types.SimpleNamespace(conf=types.SimpleNamespace(spec={}))
+		fake_addon = types.SimpleNamespace(initTranslation=lambda: None)
+		fake_sysutils = types.SimpleNamespace(hasUiAccess=lambda: False)
+		fake_sec = types.SimpleNamespace(isRunningOnSecureDesktop=lambda: False)
+		fake_ep = types.SimpleNamespace(
+			Action=type("Action", (), {"__init__": lambda self: setattr(self, "_cbs", []), "register": lambda self, cb: self._cbs.append(cb), "unregister": lambda self, cb: None, "notify": lambda self, **kw: None}),
+			Decider=type("Decider", (), {"__init__": lambda self: None, "register": lambda self, cb: None, "unregister": lambda self, cb: None}),
+		)
+		stubs = {
+			pkg_name: fake_pkg,
+			f"{pkg_name}.remote": fake_remote,
+			f"{pkg_name}.i18n": fake_i18n,
+			f"{pkg_name}.remote.cues": fake_cues,
+			f"{pkg_name}.remote.input": fake_input,
+			"api": types.SimpleNamespace(copyToClip=lambda text="": None),
+			"addonHandler": fake_addon,
+			"braille": types.SimpleNamespace(decide_enabled=fake_ep.Decider(), handler=types.SimpleNamespace(enabled=False, displaySize=0)),
+			"braille.display.driver": types.SimpleNamespace(BrailleDisplayDriver=object),
+			"braille.display.gesture": types.SimpleNamespace(BrailleDisplayGesture=object),
+			"braille.input.gesture": types.SimpleNamespace(BrailleInputGesture=object),
+			"braille.extensions": types.SimpleNamespace(decide_enabled=fake_ep.Decider()),
+			"config": fake_cfg_mod,
+			"core": types.SimpleNamespace(_hasShutdownBeenTriggered=False),
+			"extensionPoints": fake_ep,
+			"globalVars": types.SimpleNamespace(appArgs=types.SimpleNamespace(secure=False)),
+			"gui": types.SimpleNamespace(mainFrame=None, messageBox=lambda *a, **kw: None),
+			"inputCore": types.SimpleNamespace(decide_handleRawKey=fake_ep.Decider(), NoInputGestureAction=Exception),
+			"keyboardHandler": types.SimpleNamespace(
+				KeyboardInputGesture=type("KG", (), {"__init__": lambda self, mods, vk, sc, ext: setattr(self, "isModifier", False), "script": None, "_generalizeModifiers": staticmethod(lambda m: m)}),
+				canModifiersPerformAction=lambda m: False,
+			),
+			"logHandler": types.SimpleNamespace(log=types.SimpleNamespace(info=lambda *a, **kw: None, debug=lambda *a, **kw: None, warning=lambda *a, **kw: None, error=lambda *a, **kw: None)),
+			"nvwave": types.SimpleNamespace(playWaveFile=lambda *a, **kw: None),
+			"speech": fake_speech,
+			"speech.commands": types.SimpleNamespace(CallbackCommand=fake_cb_cls, BaseCallbackCommand=fake_cb_cls, _CancellableSpeechCommand=object),
+			"speech.priorities": types.SimpleNamespace(Spri=types.SimpleNamespace(NOW=spri_now, NORMAL=object())),
+			"speech.types": types.SimpleNamespace(SpeechSequence=list),
+			"speech.extensions": types.SimpleNamespace(post_speechPaused=fake_ep.Action(), pre_speechQueued=fake_ep.Action()),
+			"systemUtils": fake_sysutils,
+			"tones": types.SimpleNamespace(beep=lambda *a, **kw: None),
+			"ui": fake_ui,
+			"utils.security": fake_sec,
+			"winUser": types.SimpleNamespace(VK_NONE=0),
+			"wx": fake_wx,
+		}
+		with patch.dict(sys.modules, stubs):
+			spec_compat = importlib.util.spec_from_file_location(f"{pkg_name}.remote.compat", os.path.join(ADDON_PKG, "remote", "compat.py"))
+			compat_mod = importlib.util.module_from_spec(spec_compat)
+			sys.modules[f"{pkg_name}.remote.compat"] = compat_mod
+			spec_compat.loader.exec_module(compat_mod)
+
+			# Off-thread call must marshal via wx.CallAfter
+			is_main[0] = False
+			compat_mod.delayedMessage("from-worker")
+			self.assertEqual(len(calls), 1)
+			self.assertEqual(calls[0][0], "callAfter")
+			self.assertEqual(calls[0][2], ("from-worker",))
+
+			# Main-thread call schedules 350ms timer, activates protection, executes inside wrap, and clears via CallbackCommand
+			is_main[0] = True
+			calls.clear()
+			spoken_cmds.clear()
+			wrap_state = {"inside": False, "seen_inside": False}
+			def _wrap(fn):
+				wrap_state["inside"] = True
+				try:
+					fn()
+				finally:
+					wrap_state["inside"] = False
+			fake_ui.message = lambda text, **kw: (wrap_state.__setitem__("seen_inside", wrap_state["inside"]), calls.append(("msg", text, kw)))
+			compat_mod.delayedMessage("status-msg", wrap=_wrap)
+			self.assertTrue(compat_mod.isStatusSpeechActive())
+			self.assertEqual(len(timers), 1)
+			self.assertEqual(timers[0][0], 350)
+			timers[0][1]()
+			self.assertTrue(wrap_state["seen_inside"])
+			self.assertEqual(calls[-1], ("msg", "status-msg", {"speechPriority": spri_now}))
+			self.assertEqual(len(spoken_cmds), 1)
+			spoken_cmds[0][0][0].fn()
+			self.assertFalse(compat_mod.isStatusSpeechActive())
+
+			# 2. LocalMachine.cancelSpeech must NOT interrupt active local status speech, then resumes after CallbackCommand
+			spec_lm = importlib.util.spec_from_file_location(f"{pkg_name}.remote.localMachine", os.path.join(ADDON_PKG, "remote", "localMachine.py"))
+			lm_mod = importlib.util.module_from_spec(spec_lm)
+			spec_lm.loader.exec_module(lm_mod)
+			lm = lm_mod.LocalMachine()
+			compat_mod._markStatusSpeech("active status")
+			calls.clear()
+			lm.cancelSpeech()
+			self.assertEqual(calls, [])
+			compat_mod.clearStatusSpeech()
+			lm.cancelSpeech()
+			self.assertEqual(len(calls), 1)
+			self.assertEqual(calls[0][0], "callAfter")
+
+			# 3. configuration.SPEC["returnLocalOnDrop"] defaults to True
+			spec_cfg = importlib.util.spec_from_file_location(f"{pkg_name}.remote.configuration", os.path.join(ADDON_PKG, "remote", "configuration.py"))
+			cfg_mod = importlib.util.module_from_spec(spec_cfg)
+			sys.modules[f"{pkg_name}.remote.configuration"] = cfg_mod
+			spec_cfg.loader.exec_module(cfg_mod)
+			self.assertEqual(cfg_mod.SPEC["returnLocalOnDrop"], "boolean(default=True)")
+
+			# 4. Behavioral RemoteClient tests: unpaired key-up guard, follower mute refusal, unconditional auto-return
+			spec_ci = importlib.util.spec_from_file_location(f"{pkg_name}.remote.connectionInfo", os.path.join(ADDON_PKG, "remote", "connectionInfo.py"))
+			ci_mod = importlib.util.module_from_spec(spec_ci)
+			sys.modules[f"{pkg_name}.remote.connectionInfo"] = ci_mod
+			spec_ci.loader.exec_module(ci_mod)
+			spec_proto = importlib.util.spec_from_file_location(f"{pkg_name}.remote.protocol", os.path.join(ADDON_PKG, "remote", "protocol.py"))
+			proto_mod = importlib.util.module_from_spec(spec_proto)
+			sys.modules[f"{pkg_name}.remote.protocol"] = proto_mod
+			spec_proto.loader.exec_module(proto_mod)
+			for mod_name in ("remote.secureDesktop", "remote.serializer", "remote.session", "remote.transport"):
+				m = types.ModuleType(f"{pkg_name}.{mod_name}")
+				m.SecureDesktopHandler = object
+				m.JSONSerializer = object
+				m.FollowerSession = object
+				m.LeaderSession = object
+				m.RelayTransport = object
+				m.WebSocketRelayTransport = object
+				sys.modules[f"{pkg_name}.{mod_name}"] = m
+			fake_cues.disconnected = lambda *a, **kw: None
+			spec_cl = importlib.util.spec_from_file_location(f"{pkg_name}.remote.client", os.path.join(ADDON_PKG, "remote", "client.py"))
+			cl_mod = importlib.util.module_from_spec(spec_cl)
+			spec_cl.loader.exec_module(cl_mod)
+
+			sent_keys = []
+			rc = object.__new__(cl_mod.RemoteClient)
+			rc.onStateChanged = lambda: None
+			rc.onLost = lambda: None
+			rc.sendingKeys = True
+			rc.keyModifiers = set()
+			rc.hostPendingModifiers = set()
+			rc.handledLocally = set()
+			rc.forwarded = {}
+			rc.localScripts = set()
+			rc.manualMute = False
+			rc.joined = True
+			rc.secureDesktop = False
+			rc.sdHandler = types.SimpleNamespace(leaveSecureDesktop=lambda: None)
+			rc.localMachine = types.SimpleNamespace(receivingBraille=False)
+			rc.info = types.SimpleNamespace(mode=ci_mod.ConnectionMode.LEADER)
+			rc.session = types.SimpleNamespace(
+				connectedFollowersCount=1,
+				transport=types.SimpleNamespace(connected=True),
+				unregisterBrailleInput=lambda: None,
+				_stopFollowerLeftTimer=lambda: None,
+				clearPeers=lambda: None,
+			)
+			rc._sendKey = lambda keyCode, pressed, scanCode=None: sent_keys.append((keyCode, pressed))
+
+			# Unpaired key-up (e.g. Escape/Enter released after resumeControlAfterDialog) stays local
+			res_up = rc.processKeyInput(vkCode=27, scanCode=1, extended=False, pressed=False)
+			self.assertTrue(res_up)
+			self.assertEqual(sent_keys, [])
+
+			# Paired key-down then key-up forwards both cleanly
+			res_down = rc.processKeyInput(vkCode=65, scanCode=30, extended=False, pressed=True)
+			res_up2 = rc.processKeyInput(vkCode=65, scanCode=30, extended=False, pressed=False)
+			self.assertFalse(res_down)
+			self.assertFalse(res_up2)
+			self.assertEqual(sent_keys, [((65, False), True), ((65, False), False)])
+
+			# toggleMute refuses on follower and toggles on controller
+			rc.info = types.SimpleNamespace(mode=ci_mod.ConnectionMode.FOLLOWER)
+			rc.toggleMute()
+			self.assertFalse(rc.manualMute)
+			rc.info = types.SimpleNamespace(mode=ci_mod.ConnectionMode.LEADER)
+			rc.toggleMute()
+			self.assertTrue(rc.manualMute)
+
+			# _checkControllerPeers always returns to local even without config option
+			rc.sendingKeys = True
+			rc.session.connectedFollowersCount = 0
+			rc._checkControllerPeers()
+			self.assertFalse(rc.sendingKeys)
+
+			# _connectionLost always returns to local
+			rc.sendingKeys = True
+			rc.session.transport = fake_tr = rc.session.transport
+			rc._connectionLost(fake_tr)
+			self.assertFalse(rc.sendingKeys)
+			self.assertFalse(rc.joined)
+
+			# pushClipboard rejects >256 KiB payload without sending on transport
+			sent_msgs = []
+			rc.joined = True
+			rc.session.connectedClientsCount = 1
+			rc.session.transport.connected = True
+			rc.session.transport = types.SimpleNamespace(connected=True, send=lambda *a, **kw: sent_msgs.append((a, kw)))
+			sys.modules["api"].getClipData = lambda: "x" * (256 * 1024 + 10)
+			rc.pushClipboard()
+			self.assertEqual(sent_msgs, [])
+
+			# FollowerSession.close() must NOT crash with AttributeError
+			fake_tr_mod = types.ModuleType(f"{pkg_name}.remote.transport")
+			fake_tr_mod.RelayTransport = object
+			sys.modules[f"{pkg_name}.remote.transport"] = fake_tr_mod
+			unreg = []
+			sys.modules["braille.extensions"].filter_displaySize = types.SimpleNamespace(unregister=lambda fn: unreg.append(fn))
+			sys.modules["braille"].filter_displaySize = sys.modules["braille.extensions"].filter_displaySize
+			sys.modules["speech.extensions"].speechCanceled = fake_ep.Action()
+			sys.modules["nvwave"].decide_playWaveFile = fake_ep.Decider()
+			sys.modules["scriptHandler"] = types.SimpleNamespace()
+			sys.modules["brailleInput"] = types.SimpleNamespace()
+			spec_sess = importlib.util.spec_from_file_location(f"{pkg_name}.remote.session", os.path.join(ADDON_PKG, "remote", "session.py"))
+			sess_mod = importlib.util.module_from_spec(spec_sess)
+			spec_sess.loader.exec_module(sess_mod)
+			fs = object.__new__(sess_mod.FollowerSession)
+			fs.pressedKeys = {}
+			fs.callbacksAdded = False
+			fs.leaders = {}
+			fs.followers = set()
+			fs.transport = types.SimpleNamespace(close=lambda: unreg.append("transport.close"))
+			fs.localMachine = types.SimpleNamespace(handleFilterDisplaySize="fds_cb", setBrailleDisplaySize=lambda s: None)
+			fs.close()
+			self.assertIn("transport.close", unreg)
+			self.assertIn("fds_cb", unreg)
+
+		# P2PTransferClient.upload raises p2p_disconnected immediately if is_file_ready drops
+		import io
+		from queue import Queue
+		import transfer as tr_mod
+		dead_q = Queue()
+		dead_q.put('{"type":"ready"}')
+		dead_peer = types.SimpleNamespace(is_file_ready=False, file_buffered_amount=lambda: 0, send_file_binary=lambda b: False, send_file_text=lambda s: False)
+		offer = Offer("d" * 32, "p2p", "a.bin", 10, "0" * 32, "0" * 16)
+		with self.assertRaises(tr_mod.TransferError) as ctx:
+			tr_mod.P2PTransferClient(dead_peer, dead_q).upload(io.BytesIO(b"0123456789"), offer, "sec")
+		self.assertEqual(ctx.exception.code, "p2p_disconnected")
+
+		# 5. __init__.py & dialogs.py static contracts + dead-code removal
+		init_src = (pathlib.Path(ADDON_PKG) / "__init__.py").read_text("utf-8")
+		self.assertIn('gesture="kb:windows+shift+f11"', init_src)
+		self.assertIn('"script_controlCenter"', init_src)
+		self.assertIn("if self._by_controller():\n\t\t\treturn", init_src)
+		self.assertIn("was_pending = self.client.pending", init_src)
+		self.assertIn("if connected and self.client.controller:", init_src)
+		self.assertIn('"Mute my microphone"', init_src)
+		self.assertIn('"Unmute my microphone"', init_src)
+		self.assertIn('"My microphone off"', init_src)
+		self.assertIn('"My microphone on"', init_src)
+
+		client_src = (pathlib.Path(ADDON_PKG) / "remote" / "client.py").read_text("utf-8")
+		self.assertNotIn("lostWhileControlling", client_src)
+		self.assertNotIn("_checkFollowerBack", client_src)
+		self.assertNotIn('getRemoteConfig()["returnLocalOnDrop"]', client_src)
+
+		dialogs_src = (pathlib.Path(ADDON_PKG) / "dialogs.py").read_text("utf-8")
+		self.assertIn("class ControlCenterDialog", dialogs_src)
+		self.assertNotIn("returnLocalOnDrop", dialogs_src)
+		self.assertIn('"Allow the controlling computer to hear my microphone turning on and off"', dialogs_src)
+		self.assertIn('"Turn on my microphone when connected"', dialogs_src)
 
 
 if __name__ == "__main__":

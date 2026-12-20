@@ -25,7 +25,7 @@ try:
 except Exception:
 	pass
 
-from .dialogs import CertificateDialog, ConnectDialog, ToonRemoteSettingsPanel, key_error, privacy_label, settingsChanged
+from .dialogs import CertificateDialog, ConnectDialog, ControlCenterDialog, ToonRemoteSettingsPanel, key_error, privacy_label, settingsChanged
 from . import debuglog, devlog_upload, p2p as p2p_mod, updater
 from .files import Files
 from .i18n import tr as _
@@ -51,6 +51,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		self.mediaReceiver = None
 		self.mediaAudioActive = False
 		self.mediaAudioPending = False
+		self._mediaPendingTimer = None
 		self._savedManualMuteBeforeMedia = None
 		self.files = None
 		self.p2p = None
@@ -70,6 +71,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		self.menu = None
 		self.connectDialog = None
 		self.certificateDialog = None
+		self.controlCenterDialog = None
 		self.terminated = False
 		self.started = False
 		self.client = RemoteClient(self._refresh, self._joined, self._lost, self._certificate_prompt)
@@ -79,7 +81,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		for name in (
 			"script_connect", "script_disconnect", "script_muteRemote", "script_clipboard",
 			"script_sendFile", "script_sendSAS", "script_muteMicrophone", "script_muteOtherMicrophone", "script_toggleControl",
-			"script_connectionStatus", "script_toggleSystemAudio",
+			"script_controlCenter", "script_connectionStatus", "script_toggleSystemAudio",
 		):
 			self.client.registerLocalScript(getattr(self, name))
 		self.menuAvailable = not (isRunningOnSecureDesktop() or globalVars.appArgs.secure)
@@ -165,10 +167,10 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		"""Return ordered (key, label) pairs for actions currently usable (unused items are hidden, not disabled)."""
 		connected = self.client.isConnected()
 		has_peer = connected and self._has_peer()
-		entries = [
-			("connection", _("Disconnect") if self.client.pending else _("Connect...")),
-		]
-		if connected:
+		entries = []
+		if not self.client.pending:
+			entries.append(("connection", _("Connect...")))
+		if connected and self.client.controller:
 			entries.append(("mute", _("Unmute remote") if self.client.manualMute else _("Mute remote")))
 		if has_peer:
 			entries.append(("clip", _("Send clipboard")))
@@ -177,7 +179,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		if connected and self.client.controller and self._has_follower():
 			entries.append(("sas", _("Send Control+Alt+Delete")))
 		if self._mic_allowed():
-			entries.append(("mic", _("Unmute microphone") if self.manualMicMute else _("Mute microphone")))
+			entries.append(("mic", _("Unmute my microphone") if self.manualMicMute else _("Mute my microphone")))
 			entries.append((
 				"otherMic",
 				_("Unmute the other computer's microphone") if self.voicePlaybackMuted else _("Mute the other computer's microphone"),
@@ -189,6 +191,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			))
 		if self.client.pending:
 			entries.append(("status", _("Connection status")))
+			# Place Disconnect away from top of menu/Control Center to prevent accidental drops on the controller.
+			entries.append(("connection", _("Disconnect")))
 		entries.append(("copyLog", _("Copy debug log")))
 		entries.append(("sendLog", _("Send debug log to developer...")))
 		entries.append(("options", _("Options...")))
@@ -428,7 +432,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 
 	def _stop_p2p(self):
 		self._cancel_p2p_fallback()
-		was_media = self.mediaAudioActive or self.mediaSender is not None or self.mediaReceiver is not None
+		was_media = self.mediaAudioActive or self.mediaAudioPending or self.mediaSender is not None or self.mediaReceiver is not None
 		if was_media:
 			self._stop_system_audio(announce=False)
 			if self.client.controller and self.client.isConnected():
@@ -480,8 +484,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 	def _on_p2p_mode_change(self, mode):
 		prev = self.connectionMode
 		self.connectionMode = mode
-		if mode != "p2p" and (self.mediaAudioActive or self.mediaSender is not None or self.mediaReceiver is not None):
-			was_active = self.mediaAudioActive
+		if mode != "p2p" and (self.mediaAudioActive or self.mediaAudioPending or self.mediaSender is not None or self.mediaReceiver is not None):
+			was_active = self.mediaAudioActive or self.mediaAudioPending
 			self._stop_system_audio(announce=False)
 			if was_active and self.client.controller:
 				delayedMessage(_("System audio listening stopped because P2P connection was lost"))
@@ -526,7 +530,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 
 	def _send_debug_log(self):
 		text, snap_size = debuglog.read_tail_with_size(300)
-		if not text:
+		if not text or not devlog_upload.compute_fingerprint(text):
 			delayedMessage(_("No debug log has been created yet."))
 			return
 		if devlog_upload.is_duplicate_manual(text):
@@ -696,25 +700,81 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		self._refresh()
 		self._mic_cue()
 
-	def _mic_cue(self):
-		def cue():
-			if self.manualMicMute:
-				tones.beep(400, 80)
-				delayedMessage(_("Microphone off"))
-			else:
-				tones.beep(1000, 80)
-				delayedMessage(_("Microphone on"))
+	def _desired_control_entries(self, was_controlling: bool = False):
+		entries = []
+		if self.client.isConnected() and self.client.controller and self._has_follower():
+			entries.append((
+				"toggleControl",
+				_("Switch to controlling local computer") if was_controlling else _("Switch to controlling remote computer"),
+			))
+		entries.extend(self._desired_menu_entries())
+		return entries
 
+	def _open_control_center(self):
+		if self.terminated or not self.menuAvailable:
+			return
+		if self._by_controller():
+			return
+		if any(d is not None for d in (self.controlCenterDialog, self.connectDialog, self.certificateDialog)):
+			return
+		was_pending = self.client.pending
+		was_controlling = self.client.pauseControlForDialog()
+		entries = self._desired_control_entries(was_controlling=was_controlling)
+		selected = None
+		with ControlCenterDialog(gui.mainFrame, entries) as dialog:
+			self.controlCenterDialog = dialog
+			gui.mainFrame.prePopup()
+			try:
+				answer = dialog.ShowModal()
+				if answer == wx.ID_OK:
+					selected = dialog.selected_key
+			finally:
+				self.controlCenterDialog = None
+				gui.mainFrame.postPopup()
+		if selected is None:
+			if was_controlling:
+				self.client.resumeControlAfterDialog()
+			return
+		if selected == "toggleControl":
+			if was_controlling:
+				delayedMessage(_("Controlling local computer"))
+			elif self.client.resumeControlAfterDialog():
+				delayedMessage(_("Controlling remote computer"))
+			else:
+				delayedMessage(_("Not connected") if not self.client.isConnected() else _("No controlled computers are connected"))
+			return
+		if selected == "connection" and was_pending and not self.client.pending:
+			delayedMessage(_("Not connected"))
+			return
+		_item_id, action = self._menuDefs[selected]
+		if selected in ("connection", "file", "options"):
+			wx.CallAfter(action)
+			return
+		action()
+		if was_controlling:
+			self.client.resumeControlAfterDialog()
+
+	def _mic_cue(self):
 		session = self.client.session
 		# Privacy (user 2026-12-04): on the controlled computer the microphone on/off cue stays here unless
-		# "Allow the controlling computer to hear the microphone turning on and off" is ticked
-		if (
-			session is not None and not self.client.controller
-			and not getRemoteConfig()["micSoundsToController"] and hasattr(session, "localOnly")
-		):
-			session.localOnly(cue)
+		# "Allow the controlling computer to hear my microphone turning on and off" is ticked.
+		wrap = (
+			session.localOnly
+			if (
+				session is not None and not self.client.controller
+				and not getRemoteConfig()["micSoundsToController"] and hasattr(session, "localOnly")
+			)
+			else None
+		)
+		if self.manualMicMute:
+			hz, msg = 400, _("My microphone off")
 		else:
-			cue()
+			hz, msg = 1000, _("My microphone on")
+		if wrap is not None:
+			wrap(lambda: tones.beep(hz, 80))
+		else:
+			tones.beep(hz, 80)
+		delayedMessage(msg, wrap=wrap)
 
 	def _toggle_other_mic(self):
 		if not self.client.isConnected():
@@ -775,7 +835,12 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		wx.CallAfter(self._disconnect_key)
 
 	def _disconnect_key(self):
-		# In the Connect dialog the disconnect key closes it, like Cancel (also stops a key check in progress)
+		# Close an open Control Center or Connect dialog cleanly; defer confirmDisconnect so postPopup() finishes first.
+		cc = self.controlCenterDialog
+		if cc is not None and cc.IsModal():
+			cc.EndModal(wx.ID_CANCEL)
+			wx.CallAfter(self.client.confirmDisconnect)
+			return
 		dialog = self.connectDialog
 		if dialog is not None and dialog.IsModal():
 			dialog.checking = False
@@ -799,7 +864,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 	def script_sendSAS(self, gesture):
 		self.client.sendSAS()
 
-	@script(description=_("Mute or unmute the microphone"), gesture="kb:alt+NVDA+m")
+	@script(description=_("Mute or unmute my microphone"), gesture="kb:alt+NVDA+m")
 	def script_muteMicrophone(self, gesture):
 		self._toggle_mic()
 
@@ -810,6 +875,10 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 	@script(description=_("Switch between controlling the local and remote computers"), gesture="kb:windows+f11")
 	def script_toggleControl(self, gesture):
 		self.client.toggleRemoteKeyControl(gesture)
+
+	@script(description=_("Open TH Toon Remote Control Center"), gesture="kb:windows+shift+f11")
+	def script_controlCenter(self, gesture):
+		wx.CallAfter(self._open_control_center)
 
 	def _on_p2p_voice_data(self, data):
 		if data[:4] == MEDIA_MAGIC:
@@ -846,6 +915,22 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			return _("Direct P2P audio channel is not ready yet. Please try again in a moment.")
 		return _("System audio listening is only available when connected via P2P as controller")
 
+	def _cancel_media_pending_timer(self):
+		timer, self._mediaPendingTimer = self._mediaPendingTimer, None
+		if timer is not None:
+			try:
+				timer.Stop()
+			except Exception:
+				pass
+
+	def _on_media_pending_timeout(self):
+		self._mediaPendingTimer = None
+		if not self.mediaAudioPending:
+			return
+		self.mediaAudioPending = False
+		self._refresh()
+		delayedMessage(_("Failed to start system audio: {error}").format(error="timeout"))
+
 	def _toggle_system_audio(self, from_menu=False):
 		if not self._media_audio_allowed():
 			delayedMessage(self._media_audio_unavailable_reason())
@@ -860,10 +945,13 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			self._stop_system_audio(announce=True, from_menu=from_menu)
 		else:
 			self.mediaAudioPending = True
+			self._cancel_media_pending_timer()
+			self._mediaPendingTimer = wx.CallLater(8000, self._on_media_pending_timeout)
 			self._refresh()
 			transport.send(Message.TOON_MEDIA_AUDIO, action="start", opus=is_opus_available())
 
 	def _stop_system_audio(self, announce=False, from_menu=False):
+		self._cancel_media_pending_timer()
 		if self.mediaSender is not None:
 			self.mediaSender.stop()
 			self.mediaSender = None
@@ -935,8 +1023,11 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			if transport is not None:
 				transport.send(Message.TOON_MEDIA_AUDIO, action="stopped")
 		elif action == "started":
+			self._cancel_media_pending_timer()
 			self.mediaAudioPending = False
 			if not self.client.controller or self.connectionMode != "p2p":
+				if transport is not None and self.client.isConnected():
+					transport.send(Message.TOON_MEDIA_AUDIO, action="stop")
 				return
 			if self.mediaReceiver is not None:
 				self.mediaReceiver.stop()
@@ -974,7 +1065,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		self.terminated = True
 		self._stop_system_audio(announce=False)
 		self._cancel_p2p_fallback()
-		for dialog in (self.connectDialog, self.certificateDialog):
+		for dialog in (self.controlCenterDialog, self.connectDialog, self.certificateDialog):
 			if dialog is not None and dialog.IsModal():
 				dialog.EndModal(wx.ID_CANCEL)
 		if self.menuAvailable:

@@ -16,18 +16,19 @@ Two packages are available and interoperate seamlessly across versions:
 
 Each key can be used by only one pair of computers at a time. Standard connections enable remote control, clipboard sharing, two-way microphone, and file transfer.
 
-Press `Windows+F11` on the controller to switch control between your computer and the remote computer. To use TH Toon Remote on the Windows secure desktop, copy NVDA's saved settings to secure screens from General settings on the controlled computer. Sending `Control+Alt+Delete` requires an installed copy of NVDA on the target computer.
+Press `Windows+Shift+F11` on either computer to open the **TH Toon Remote Control Center** with all currently usable actions (press `Escape` to close). On the controlling computer, press `Windows+F11` to toggle local/remote control directly. If the connection or target computer disconnects while controlling remotely, keyboard control always returns to your local computer automatically. To use TH Toon Remote on the Windows secure desktop, copy NVDA's saved settings to secure screens from General settings on the controlled computer. Sending `Control+Alt+Delete` requires an installed copy of NVDA on the target computer.
 
-The **Tools > TH Toon Remote** menu only shows commands that are usable in the current state; unavailable items are hidden instead of cluttering screen-reader navigation.
+The **Tools > TH Toon Remote** menu only shows commands that are usable in the current state, and **Mute remote / Unmute remote** appears only on the controlling computer.
 
 ## Keyboard shortcuts
 
 - `Alt+NVDA+Page Up` or `Alt+NVDA+R`: Open Connect dialog
 - `Alt+NVDA+Page Down`: Disconnect
 - `Windows+F11`: Switch control between local and remote computers
-- `Alt+NVDA+M`: Mute or unmute your microphone
+- `Windows+Shift+F11`: Open TH Toon Remote Control Center (centralized list of all usable actions including switching computers, sending files, checking status, muting my mic or the other computer's mic, and controller-only remote mute; press `Escape` to close)
+- `Alt+NVDA+M`: Mute or unmute my microphone
 - `Alt+NVDA+U`: Mute or unmute the other computer's microphone locally
-- `Alt+NVDA+Home`: Mute or unmute remote NVDA speech
+- `Alt+NVDA+Home`: Mute or unmute remote NVDA speech (controller only)
 - `Alt+NVDA+End`: Send clipboard text to the other computer
 - `Alt+NVDA+F`: Open Send file dialog
 - `Alt+NVDA+Delete`: Send Control+Alt+Delete

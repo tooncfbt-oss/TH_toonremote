@@ -164,7 +164,7 @@ class LocalMachine:
 		:note: Speech cancellation is ignored if the local machine is muted.
 		    Uses wx.CallAfter to ensure thread-safe execution.
 		"""
-		if self.isMuted:
+		if self.isMuted or compat.isStatusSpeechActive():
 			return
 		wx.CallAfter(speech._manager.cancel)
 
@@ -317,7 +317,7 @@ class LocalMachine:
 			ctypes.windll.sas.SendSAS(not isRunningOnSecureDesktop())
 		else:
 			# Translators: Message displayed when a remote computer tries to send control+alt+delete but UI Access is disabled.
-			ui.message(_("Unable to trigger control+alt+delete"))
+			compat.delayedMessage(_("Unable to trigger control+alt+delete"))
 
 	@staticmethod
 	def _canSendSAS() -> bool:

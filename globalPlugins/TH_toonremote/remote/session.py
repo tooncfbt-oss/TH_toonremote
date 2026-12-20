@@ -87,7 +87,7 @@ except ImportError:  # older NVDA (2024.1) has no wave hook, so wave cues are ju
 from speech.extensions import speechCanceled
 
 from . import compat, configuration, connectionInfo, cues
-from .compat import post_speechPaused, pre_speechQueued
+from .compat import delayedMessage, post_speechPaused, pre_speechQueued
 from ..i18n import tr as _
 from .localMachine import LocalMachine
 from .protocol import RemoteMessageType
@@ -169,7 +169,7 @@ class RemoteSession:
 		    - Prevents further communication
 		"""
 		log.error("Protocol version mismatch detected with relay server")
-		ui.message(
+		delayedMessage(
 			_(
 				# Translators: The fixed relay rejected the add-on protocol version.
 				"The TH Toon Remote server is not compatible with this version of the add-on.",
@@ -361,7 +361,6 @@ class FollowerSession(RemoteSession):
 		self.setDisplaySize()
 
 	def close(self) -> None:
-		self._stopFollowerLeftTimer()
 		super().close()
 		self.clearPeers()
 		compat.brailleExtension("filter_displaySize").unregister(self.localMachine.handleFilterDisplaySize)
@@ -619,12 +618,12 @@ class LeaderSession(RemoteSession):
 		self.followerLeftTimer = None
 		if not self.followers and self.transport.connected:
 			# Translators: spoken on the controlling computer when the controlled one leaves the session
-			ui.message(_("The controlled computer disconnected"))
+			delayedMessage(_("The controlled computer disconnected"))
 
 	def handleNVDANotConnected(self) -> None:
 		log.warning("Attempted to connect to remote NVDA that is not available")
 		speech.cancelSpeech()
-		ui.message(
+		delayedMessage(
 			# Translators: Message for when the remote NVDA is not connected
 			_("Remote NVDA not connected"),
 		)

@@ -254,7 +254,7 @@ class WSTransferClient:
 		if cancel.is_set():
 			raise Cancelled()
 
-	def upload(self, file, offer, secret, *, cancel=None, progress=lambda count: None):
+	def upload(self, file, offer, secret, *, cancel=None, progress=lambda count: None, stall=300.0):
 		cancel = cancel if cancel is not None else Event()
 		plain_size = offer.size
 		box = AesGcm(derive(secret, bytes.fromhex(offer.salt), FILE_KDF_ROUNDS))
@@ -289,11 +289,14 @@ class WSTransferClient:
 			sent_offset = 0
 			acked_offset = 0
 			max_in_flight = WINDOW_CHUNKS * CHUNK_SIZE
+			last_ack = monotonic()
 
 			while sent_offset < size:
 				self._check_cancel(cancel)
 				while sent_offset - acked_offset >= max_in_flight:
 					self._check_cancel(cancel)
+					if monotonic() - last_ack > stall:
+						raise TransferError("stalled")
 					frame = ws.recv(timeout=0.25)
 					if frame is None:
 						continue
@@ -302,6 +305,7 @@ class WSTransferClient:
 						msg = json.loads(payload.decode("utf-8"))
 						if msg.get("type") == "ack":
 							acked_offset = max(acked_offset, int(msg.get("offset", 0)))
+							last_ack = monotonic()
 							progress(acked_offset)
 						elif msg.get("type") in ("cancel", "peer_closed"):
 							raise Cancelled()
@@ -312,6 +316,7 @@ class WSTransferClient:
 					raise TransferError("file_changed")
 				ws.send_binary(_OFFSET_STRUCT.pack(sent_offset) + block)
 				sent_offset += len(block)
+				last_ack = monotonic()
 
 				# Drain any available ACKs without blocking
 				while True:
@@ -362,11 +367,12 @@ class WSTransferClient:
 		name = sanitize_name(offer.name)
 		box = AesGcm(derive(secret, bytes.fromhex(offer.salt), FILE_KDF_ROUNDS))
 		size = stored_size(offer.size)
-		fd, part_name = tempfile.mkstemp(prefix=".th-toonremote-", suffix=".part", dir=directory)
-		part = Path(part_name)
 		url = f"{self.relay_url}/ws/file?room={self.room}&job={self.job_id}&role=receiver"
 		ws = WebSocketClient.connect(url, timeout=self.timeout)
+		part = None
 		try:
+			fd, part_name = tempfile.mkstemp(prefix=".th-toonremote-", suffix=".part", dir=directory)
+			part = Path(part_name)
 			with os.fdopen(fd, "wb") as file:
 				decryptor = _Decryptor(file, offer.size, box, bytes.fromhex(offer.nonce))
 				progress(0)
@@ -408,7 +414,8 @@ class WSTransferClient:
 			return _publish(part, directory, name)
 		finally:
 			ws.close()
-			part.unlink(missing_ok=True)
+			if part is not None:
+				part.unlink(missing_ok=True)
 
 
 class P2PTransferClient:
@@ -434,7 +441,7 @@ class P2PTransferClient:
 		except Empty:
 			return None
 
-	def upload(self, file, offer, secret, *, cancel=None, progress=lambda count: None):
+	def upload(self, file, offer, secret, *, cancel=None, progress=lambda count: None, stall=300.0):
 		cancel = cancel if cancel is not None else Event()
 		plain_size = offer.size
 		box = AesGcm(derive(secret, bytes.fromhex(offer.salt), FILE_KDF_ROUNDS))
@@ -461,20 +468,28 @@ class P2PTransferClient:
 
 		sent_offset = 0
 		acked_offset = 0
+		last_ack = monotonic()
 
 		while sent_offset < size:
 			self._check_cancel(cancel)
+			if not self.p2p.is_file_ready:
+				raise TransferError("p2p_disconnected")
 			# Re-evaluated every chunk, so starting or stopping the microphone mid-transfer takes effect at once.
 			polite = bool(self.audio_active())
 			chunk = AUDIO_CHUNK_SIZE if polite else CHUNK_SIZE
 			max_in_flight = AUDIO_WINDOW_BYTES if polite else P2P_WINDOW_CHUNKS * CHUNK_SIZE
 			while sent_offset - acked_offset >= max_in_flight or self.p2p.file_buffered_amount() > max_in_flight:
 				self._check_cancel(cancel)
+				if not self.p2p.is_file_ready:
+					raise TransferError("p2p_disconnected")
+				if monotonic() - last_ack > stall:
+					raise TransferError("stalled")
 				item = self._recv(0.1)
 				if isinstance(item, str):
 					msg = json.loads(item)
 					if msg.get("type") == "ack":
 						acked_offset = max(acked_offset, int(msg.get("offset", 0)))
+						last_ack = monotonic()
 						progress(acked_offset)
 					elif msg.get("type") in ("cancel", "peer_closed"):
 						raise Cancelled()
@@ -486,6 +501,7 @@ class P2PTransferClient:
 			if not self.p2p.send_file_binary(_OFFSET_STRUCT.pack(sent_offset) + block):
 				raise TransferError("p2p_disconnected")
 			sent_offset += len(block)
+			last_ack = monotonic()
 			if polite:
 				sleep(AUDIO_CHUNK_PAUSE)
 

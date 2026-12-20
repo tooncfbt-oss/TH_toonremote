@@ -12,6 +12,10 @@ from .remote.compat import delayedMessage
 from .remote.configuration import getRemoteConfig
 from .remote.connectionInfo import ConnectionMode, Privacy
 import ui
+try:
+	from speech.priorities import Spri
+except ImportError:
+	Spri = None
 
 settingsChanged = Action()
 
@@ -142,7 +146,10 @@ class ConnectDialog(wx.Dialog):
 		if self.checking or not _validate_key(self.fields.key):
 			return
 		self.checking = True
-		ui.message(_("Checking the key..."))
+		if Spri is not None:
+			ui.message(_("Checking the key..."), speechPriority=Spri.NOW)
+		else:
+			ui.message(_("Checking the key..."))
 		self.attempt(self.fields.mode, self.fields.key.GetValue(), self.fields.privacy, self._done)
 
 	def _done(self, error):
@@ -158,6 +165,55 @@ class ConnectDialog(wx.Dialog):
 
 	def _on_cancel(self, event):
 		self.checking = False
+		event.Skip()
+
+
+class ControlCenterDialog(wx.Dialog):
+	"""Single keyboard-accessible hub (Windows+Shift+F11) listing all currently usable TH Toon Remote actions."""
+
+	def __init__(self, parent, entries):
+		super().__init__(parent, title=_("TH Toon Remote Control Center"))
+		self.keys = [key for key, _label in entries]
+		labels = [label for _key, label in entries]
+		layout = wx.BoxSizer(wx.VERTICAL)
+		fields = wx.BoxSizer(wx.VERTICAL)
+		helper = guiHelper.BoxSizerHelper(self, sizer=fields)
+		self.list = helper.addLabeledControl(_("&Actions:"), wx.ListBox, choices=labels)
+		self.list.SetMinSize((420, min(320, max(160, len(labels) * 28))))
+		if labels:
+			self.list.SetSelection(0)
+		layout.Add(fields, flag=wx.EXPAND | wx.ALL, border=10)
+		buttons = self.CreateStdDialogButtonSizer(wx.OK | wx.CANCEL)
+		layout.Add(buttons, flag=wx.EXPAND | wx.LEFT | wx.RIGHT | wx.BOTTOM, border=10)
+		self.SetAffirmativeId(wx.ID_OK)
+		self.SetEscapeId(wx.ID_CANCEL)
+		self.SetSizerAndFit(layout)
+		self.CentreOnParent()
+		self.list.SetFocus()
+		self.list.Bind(wx.EVT_LISTBOX_DCLICK, self._on_activate)
+		self.Bind(wx.EVT_CHAR_HOOK, self._on_key)
+		self.Bind(wx.EVT_BUTTON, self._on_activate, id=wx.ID_OK)
+
+	@property
+	def selected_key(self):
+		idx = self.list.GetSelection()
+		if idx != wx.NOT_FOUND and 0 <= idx < len(self.keys):
+			return self.keys[idx]
+		return None
+
+	def _on_activate(self, event):
+		if self.selected_key is not None:
+			self.EndModal(wx.ID_OK)
+
+	def _on_key(self, event):
+		code = event.GetKeyCode()
+		if code == wx.WXK_ESCAPE:
+			self.EndModal(wx.ID_CANCEL)
+			return
+		if code in (wx.WXK_RETURN, wx.WXK_NUMPAD_ENTER, wx.WXK_SPACE) and self.FindFocus() is self.list:
+			if self.selected_key is not None:
+				self.EndModal(wx.ID_OK)
+			return
 		event.Skip()
 
 
@@ -193,9 +249,8 @@ class ToonRemoteSettingsPanel(SettingsPanel):
 		for name, label in (
 			("enableP2P", _("Enable direct P2P upgrade when possible")),
 			("reportConnectionMode", _("Announce when connection mode changes (P2P / Server)")),
-			("micSoundsToController", _("Allow the controlling computer to hear the microphone turning on and off")),
-			("micOnConnect", _("Turn on the microphone when connected")),
-			("returnLocalOnDrop", _("Control this computer again when the connection drops")),
+			("micSoundsToController", _("Allow the controlling computer to hear my microphone turning on and off")),
+			("micOnConnect", _("Turn on my microphone when connected")),
 			("autoSendDevLog", _("Automatically send technical diagnostic logs on errors (temporary)")),
 		):
 			box = wx.CheckBox(self, label=label)

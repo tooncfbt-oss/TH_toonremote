@@ -457,11 +457,7 @@ class P2PPeer:
 			dc = self._file_dc
 		raw = text.encode("utf-8")
 		buf = ct.create_string_buffer(raw)  # null-terminated for size=-1
-		ok = self._lib.rtcSendMessage(dc, buf, -1) >= 0
-		if ok and not self._logged_ctrl_tx:
-			self._logged_ctrl_tx = True
-			dlog("p2p", "first_ctrl_tx")
-		return ok
+		return self._lib.rtcSendMessage(dc, buf, -1) >= 0
 
 	def send_control(self, text: str) -> bool:
 		with self._lock:

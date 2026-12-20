@@ -117,10 +117,8 @@ class RemoteClient:
 			self._callbacks.append(callback)
 			event.register(callback)
 		transport.registerInbound(RemoteMessageType.CHANNEL_JOINED, self._channelJoined)
-		self.lostWhileControlling = False
 		if self.controller:
 			transport.registerInbound(RemoteMessageType.CLIENT_LEFT, self._checkControllerPeers)
-			transport.registerInbound(RemoteMessageType.CLIENT_JOINED, self._checkFollowerBack)
 		self.onStateChanged()
 		transport.reconnectorThread.start()
 
@@ -137,7 +135,7 @@ class RemoteClient:
 				log.info("TH Toon Remote key already in use by another pair")
 				self.disconnect(silent=True, keepResult=True)
 				if not self._report(_("This key is already in use. Choose another key.")):
-					ui.message(_("This key is already in use. Choose another key."))
+					compat.delayedMessage(_("This key is already in use. Choose another key."))
 				return
 		self.joined = True
 		if self.session is not None:
@@ -166,39 +164,17 @@ class RemoteClient:
 				message=_("Connected as controlled computer with {type}").format(type=cues.report_label(self.info.privacy))
 				if report else None,
 			)
-		if self.sendingKeys:
-			# still in control mode after the connection dropped (the option is off): carry on
-			if braille.handler.enabled:
-				self.session.registerBrailleInput()
-				self.localMachine.receivingBraille = True
-			if self.lostWhileControlling and self.session.connectedFollowersCount:
-				self.lostWhileControlling = False
-				ui.message(_("The controlled computer is back."))
 
 	def _checkControllerPeers(self):
 		if self.sendingKeys and not self.session.connectedFollowersCount:
-			# The controlled computer left while we were controlling it. Say so at once, interrupting other speech
-			# (the session's own delayed "disconnected" is not needed then).
+			# The controlled computer left while we were controlling it: always return control to this computer.
 			self.session._stopFollowerLeftTimer()
-			self.lostWhileControlling = True
-			if not getRemoteConfig()["returnLocalOnDrop"]:
-				# option off (default, 2026-12-04): stay in control mode; keys wait (dropped) until it is back
-				ui.message(_("The controlled computer disconnected."), speechPriority=Spri.NOW)
-				return
 			self._resetControl()
 			self.onStateChanged()
-			ui.message(
+			compat.delayedMessage(
 				_("The controlled computer disconnected. Controlling this computer."),
 				speechPriority=Spri.NOW,
 			)
-
-	def _checkFollowerBack(self, client=None, **kwargs):
-		if (
-			self.lostWhileControlling and isinstance(client, dict)
-			and client.get("connection_type") == ConnectionMode.FOLLOWER.value
-		):
-			self.lostWhileControlling = False
-			ui.message(_("The controlled computer is back."))
 
 	def _certificateFailed(self, transport):
 		if transport is not self.transport:
@@ -217,8 +193,8 @@ class RemoteClient:
 			return
 		kind = getattr(transport, "lastConnectErrorKind", "")
 		attempts = getattr(transport, "connectAttempts", 1)
-		if kind == "network" and attempts < 3:
-			# Let ConnectorThread retry transient network/DNS/edge blips automatically within attemptTimer
+		if kind == "network" and (self.onResult is None or attempts < 3):
+			# Let ConnectorThread keep retrying transient network/DNS/edge blips (indefinitely during startup auto-connect)
 			return
 		if kind == "tls":
 			message = _("Unable to verify the server security certificate. Check Windows time, Windows Updates, or antivirus HTTPS scanning.")
@@ -237,15 +213,8 @@ class RemoteClient:
 			return
 		wasJoined = self.joined
 		wasControlling = self.sendingKeys
-		# option off (default): stay in control mode while the connection comes back by itself
-		stay = wasControlling and not getRemoteConfig()["returnLocalOnDrop"]
-		if stay:
-			self.lostWhileControlling = True
-			self.forwarded.clear()
-			self.localMachine.receivingBraille = False
-			self.session.unregisterBrailleInput()
-		else:
-			self._resetControl()
+		# Always return control to the local computer when the connection drops.
+		self._resetControl()
 		self.session.clearPeers()
 		self.joined = False
 		if not self.secureDesktop:
@@ -253,7 +222,7 @@ class RemoteClient:
 			self.onLost()
 		self.onStateChanged()
 		if wasJoined:
-			cues.disconnected(wasControlling and not stay)
+			cues.disconnected(wasControlling)
 
 	def _closed(self, transport):
 		if transport is self.transport:
@@ -261,7 +230,7 @@ class RemoteClient:
 
 	def confirmDisconnect(self):
 		if not self.pending:
-			ui.message(_("Not connected"))
+			compat.delayedMessage(_("Not connected"))
 			return
 		if (
 			self.isConnected() and not self.controller
@@ -308,7 +277,10 @@ class RemoteClient:
 
 	def toggleMute(self):
 		if not self.isConnected():
-			ui.message(_("Not connected"))
+			compat.delayedMessage(_("Not connected"))
+			return
+		if not self.controller:
+			compat.delayedMessage(_("Not the controlling computer"))
 			return
 		self.manualMute = not self.manualMute
 		self.onStateChanged()
@@ -316,13 +288,16 @@ class RemoteClient:
 
 	def pushClipboard(self):
 		if not self.isConnected():
-			ui.message(_("Not connected"))
+			compat.delayedMessage(_("Not connected"))
 			return
 		if not self.session.connectedClientsCount:
-			ui.message(_("No one else is connected"))
+			compat.delayedMessage(_("No one else is connected"))
 			return
 		try:
 			text = api.getClipData()
+			if isinstance(text, str) and len(text.encode("utf-8")) > 256 * 1024:
+				compat.delayedMessage(_("Clipboard text is too large to send."))
+				return
 			self.transport.send(RemoteMessageType.SET_CLIPBOARD_TEXT, text=text)
 			cues.clipboardPushed()
 		except (TypeError, OSError):
@@ -331,11 +306,11 @@ class RemoteClient:
 
 	def sendSAS(self):
 		if not self.isConnected():
-			ui.message(_("Not connected"))
+			compat.delayedMessage(_("Not connected"))
 		elif not self.controller:
-			ui.message(_("Not the controlling computer"))
+			compat.delayedMessage(_("Not the controlling computer"))
 		elif not self.session.connectedFollowersCount:
-			ui.message(_("No controlled computers are connected"))
+			compat.delayedMessage(_("No controlled computers are connected"))
 		else:
 			self.transport.send(RemoteMessageType.SEND_SAS)
 
@@ -363,13 +338,16 @@ class RemoteClient:
 				wx.CallAfter(action, gesture)
 				return False
 		if not self.isConnected() or not self.session.connectedFollowersCount:
-			# still in control mode but the controlled computer is not here (connection dropped, option off):
-			# the key goes nowhere; Windows+F11 (a local script, above) still switches back to this computer
+			# Control is automatically returned on drop; drop any stray key if peer vanished mid-dispatch.
 			return False
 		if pressed:
 			self.forwarded[keyCode] = scanCode
-		else:
+		elif keyCode in self.forwarded:
 			self.forwarded.pop(keyCode, None)
+		else:
+			# Key was pressed locally before sendingKeys turned on (e.g. Escape/Enter closing ControlCenterDialog);
+			# let local Windows receive its key-up instead of leaking an unpaired key-up to the remote computer.
+			return True
 		self._sendKey(keyCode, pressed, scanCode)
 		return False
 
@@ -385,16 +363,41 @@ class RemoteClient:
 			self._sendKey((winUser.VK_NONE, False), True)
 			self._sendKey((winUser.VK_NONE, False), False)
 
+	def pauseControlForDialog(self) -> bool:
+		"""Temporarily return keyboard input to this computer while a local modal dialog is open."""
+		if not self.sendingKeys:
+			return False
+		self._resetControl()
+		self.onStateChanged()
+		return True
+
+	def resumeControlAfterDialog(self) -> bool:
+		"""Restore remote keyboard control after a local modal dialog closes, if peer is still present."""
+		if (
+			self.isConnected()
+			and self.controller
+			and self.session is not None
+			and self.session.connectedFollowersCount > 0
+			and not self.sendingKeys
+		):
+			self.sendingKeys = True
+			if braille.handler.enabled:
+				self.session.registerBrailleInput()
+				self.localMachine.receivingBraille = True
+			self.onStateChanged()
+			return True
+		return False
+
 	def toggleRemoteKeyControl(self, gesture):
 		if self.sendingKeys:
 			# first, so this computer can always be taken back (also while the connection is down)
 			self._switchToLocalControl()
 		elif not self.isConnected():
-			ui.message(_("Not connected"))
+			compat.delayedMessage(_("Not connected"))
 		elif not self.controller:
-			ui.message(_("Not the controlling computer"))
+			compat.delayedMessage(_("Not the controlling computer"))
 		elif not self.session.connectedFollowersCount:
-			ui.message(_("No controlled computers are connected"))
+			compat.delayedMessage(_("No controlled computers are connected"))
 		else:
 			self.hostPendingModifiers = set(gesture.modifiers)
 			self.sendingKeys = True
@@ -402,7 +405,7 @@ class RemoteClient:
 				self.session.registerBrailleInput()
 				self.localMachine.receivingBraille = True
 			self.onStateChanged()
-			ui.message(_("Controlling remote computer"))
+			compat.delayedMessage(_("Controlling remote computer"))
 
 	def _resetControl(self):
 		wasSending = self.sendingKeys
@@ -418,10 +421,9 @@ class RemoteClient:
 			self.session.unregisterBrailleInput()
 
 	def _switchToLocalControl(self):
-		self.lostWhileControlling = False
 		self._resetControl()
 		self.onStateChanged()
-		ui.message(_("Controlling local computer"))
+		compat.delayedMessage(_("Controlling local computer"))
 
 	def registerLocalScript(self, script):
 		self.localScripts.add(script)
