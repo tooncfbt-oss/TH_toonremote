@@ -62,6 +62,8 @@ TH Toon Remote checks for updates automatically via Cloudflare Workers (using se
 
 TH Toon Remote is licensed under **GNU General Public License Version 2 (GPLv2)**, adapted from NVDA 2025.1 Remote Access © 2015–2025 NV Access Limited, Christopher Toth, Tyler Spivey, Babbage B.V., David Sexton and contributors (modifications © 2026 Toon).
 
+**Attribution & Inspiration:** Adapted in part from the add-on architecture and inspired by the integrated two-way voice chat and file transfer workflow of **oabiRemote** ([oabi.net](https://oabi.net)) under GPLv2. TH Toon Remote is an independent project using its own Cloudflare Relay and P2P backend; it does not use oabi.net servers and is not officially affiliated with oabi.net.
+
 Compiled DLLs in `lib/` are bundled under NVDA's *Non-GPL Components in Plugins and Drivers* exception: `libdatachannel` and `libjuice` (MPL-2.0), `usrsctp` (BSD 3-Clause), `plog` (MIT), `Opus` (BSD 3-Clause + royalty-free patent grant), `OpenSSL 3.6.5` (Apache-2.0, 64-bit), and `Mbed TLS 3.6.4` (used under GPL-2.0-or-later, 32-bit).
 
 See `COPYING`, `THIRD_PARTY.md`, and the source repository at [github.com/tooncfbt-oss/TH_toonremote](https://github.com/tooncfbt-oss/TH_toonremote).

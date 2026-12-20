@@ -1,6 +1,9 @@
 # Third-Party Components & Licenses
 
 TH Toon Remote is licensed under **GNU General Public License Version 2 (GPLv2)** (see [`COPYING`](COPYING)).
+
+**Attribution & Inspiration:** Adapted in part from the add-on architecture and inspired by the integrated two-way voice chat and file transfer workflow of **oabiRemote** ([oabi.net](https://oabi.net)) under GPLv2. TH Toon Remote is an independent project using its own Cloudflare Relay and P2P backend; it does not use oabi.net servers and is not officially affiliated with oabi.net.
+
 Compiled native DLLs in `lib/` are bundled under NVDA's *Non-GPL Components in Plugins and Drivers* exception (see [NVDA 2025.1 copying.txt](https://download.nvaccess.org/releases/2025.1/documentation/copying.txt)), and each component remains under its respective license below.
 
 ---

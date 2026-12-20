@@ -62,6 +62,8 @@
 
 TH Toon Remote เผยแพร่ภายใต้ **GNU General Public License เวอร์ชัน 2 (GPLv2)** ดัดแปลงจากโค้ด Remote Access ของ NVDA 2025.1 © 2015–2025 NV Access Limited, Christopher Toth, Tyler Spivey, Babbage B.V., David Sexton และผู้ร่วมพัฒนา (ส่วนที่ดัดแปลงและเพิ่มเติม © 2026 Toon)
 
+**เครดิตต้นทางและแรงบันดาลใจ:** พัฒนาต่อยอดโครงสร้างส่วนเสริม รวมถึงแนวคิดการคุยไมโครโฟนสองทางและการรับส่งไฟล์ใน NVDA จาก **oabiRemote** ([oabi.net](https://oabi.net)) ภายใต้สัญญาอนุญาต GPLv2 โดย TH Toon Remote เป็นส่วนเสริมที่พัฒนาแยกอิสระ ใช้เซิร์ฟเวอร์ Cloudflare Relay และระบบ P2P ของตนเอง ไม่ได้ใช้เซิร์ฟเวอร์ของ oabi.net และไม่มีความเกี่ยวข้องอย่างเป็นทางการกับ oabi.net
+
 ไฟล์ DLL ในโฟลเดอร์ `lib` ถูกรวมเข้ามาตามข้อยกเว้น *Non-GPL Components in Plugins and Drivers* ของ NVDA ได้แก่ `libdatachannel` และ `libjuice` (MPL-2.0), `usrsctp` (BSD 3-Clause), `plog` (MIT), `Opus` (BSD 3-Clause + สิทธิบัตรแบบไม่มีค่าใช้จ่าย), `OpenSSL 3.6.5` (Apache-2.0 สำหรับรุ่น 64 บิต) และ `Mbed TLS 3.6.4` (ใช้ภายใต้ GPL-2.0-or-later สำหรับรุ่น 32 บิต)
 
 ดูรายละเอียดสัญญาอนุญาตฉบับเต็มในไฟล์ `COPYING`, `THIRD_PARTY.md` และซอร์สโค้ดได้ที่ [github.com/tooncfbt-oss/TH_toonremote](https://github.com/tooncfbt-oss/TH_toonremote)
