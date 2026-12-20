@@ -43,7 +43,7 @@
 <h3>Two-way microphone</h3>
 <p>The microphone starts muted when you connect; press <code>Alt+NVDA+M</code> to unmute. Audio uses Opus 48 kHz with voice activity detection, and automatically falls back to Pure-Python G.711 u-law on Windows 11 systems where Smart App Control blocks native DLLs.</p>
 <h3>System audio (Stereo Mix) over P2P</h3>
-<p>In <strong>Tools &gt; TH Toon Remote</strong>, the controller can toggle <strong>Listen to system audio (Stereo Mix)</strong> when connected via <strong>P2P</strong> (it is unavailable over the relay and stops automatically if P2P drops).</p>
+<p>In <strong>Tools &gt; TH Toon Remote</strong> or the <strong>Control Center</strong> (<code>Windows+Shift+F11</code>), the controller can toggle <strong>Listen to system audio (Stereo Mix)</strong> when connected via <strong>P2P</strong> (it is unavailable over the relay and stops automatically if P2P drops).</p>
 <ul>
 <li><strong>Windows 11 target:</strong> Uses WASAPI Process Loopback excluding the NVDA process, so you hear stereo media, remote NVDA speech, and two-way microphone together without echo.</li>
 <li><strong>Windows 10 target:</strong> Falls back to WASAPI Device Loopback and temporarily mutes remote NVDA speech on the controller to prevent double-talk, restoring your previous mute state when stopped.</li>
@@ -54,7 +54,7 @@
 <p>Microphone audio, Stereo Mix system audio, and file contents are encrypted end-to-end with <strong>AES-256-GCM</strong> using separate derived keys (<code>PBKDF2-HMAC-SHA256</code>) from your connection key. The connection key itself is hashed one-way into a room name and never sent in plain text to the relay. Use a long, hard-to-guess key.</p>
 
 <h2>Options, debug log, and updates</h2>
-<p>Open <strong>Options...</strong> in the TH Toon Remote menu to switch between Thai (default) and English, configure auto-connect, and adjust microphone or announcement preferences. Use <strong>Copy debug log</strong> or <strong>Send debug log to developer...</strong> in the menu to inspect or report diagnostics from <code>%TEMP%\TH_toonremote_debug.log</code>. After a successful upload to the developer, the local debug log file is deleted automatically.</p>
+<p>Open <strong>Options...</strong> in the TH Toon Remote menu to switch between Thai (default) and English, configure auto-connect, and adjust microphone, announcement, or automatic error-log preferences. Diagnostic logs are written to <code>%TEMP%\TH_toonremote_debug.log</code>; errors are sent automatically by default (temporary, with duplicate prevention), or you can use <strong>Copy debug log</strong> / <strong>Send debug log to developer...</strong> in the menu. After a successful upload to the developer, the local debug log file is deleted automatically.</p>
 <p>TH Toon Remote checks for updates automatically via Cloudflare Workers (using separate channels for 64-bit and 32-bit NVDA), or you can click <strong>Check for update</strong> in Options at any time.</p>
 
 <h2>License and source code</h2>

@@ -41,7 +41,7 @@ Unbound scripts for **Announce connection mode (P2P / Relay)** and **Toggle remo
 The microphone starts muted when you connect; press `Alt+NVDA+M` to unmute. Audio uses Opus 48 kHz with voice activity detection, and automatically falls back to Pure-Python G.711 u-law on Windows 11 systems where Smart App Control blocks native DLLs.
 
 ### System audio (Stereo Mix) over P2P
-In **Tools > TH Toon Remote**, the controller can toggle **Listen to system audio (Stereo Mix)** when connected via **P2P** (it is unavailable over the relay and stops automatically if P2P drops).
+In **Tools > TH Toon Remote** or the **Control Center** (`Windows+Shift+F11`), the controller can toggle **Listen to system audio (Stereo Mix)** when connected via **P2P** (it is unavailable over the relay and stops automatically if P2P drops).
 
 - **Windows 11 target:** Uses WASAPI Process Loopback excluding the NVDA process, so you hear stereo media, remote NVDA speech, and two-way microphone together without echo.
 - **Windows 10 target:** Falls back to WASAPI Device Loopback and temporarily mutes remote NVDA speech on the controller to prevent double-talk, restoring your previous mute state when stopped.
@@ -54,7 +54,7 @@ Microphone audio, Stereo Mix system audio, and file contents are encrypted end-t
 
 ## Options, debug log, and updates
 
-Open **Options...** in the TH Toon Remote menu to switch between Thai (default) and English, configure auto-connect, and adjust microphone or announcement preferences. Use **Copy debug log** or **Send debug log to developer...** in the menu to inspect or report diagnostics from `%TEMP%\TH_toonremote_debug.log`. After a successful upload to the developer, the local debug log file is deleted automatically.
+Open **Options...** in the TH Toon Remote menu to switch between Thai (default) and English, configure auto-connect, and adjust microphone, announcement, or automatic error-log preferences. Diagnostic logs are written to `%TEMP%\TH_toonremote_debug.log`; errors are sent automatically by default (temporary, with duplicate prevention), or you can use **Copy debug log** / **Send debug log to developer...** in the menu. After a successful upload to the developer, the local debug log file is deleted automatically.
 
 TH Toon Remote checks for updates automatically via Cloudflare Workers (using separate channels for 64-bit and 32-bit NVDA), or you can click **Check for update** in Options at any time.
 

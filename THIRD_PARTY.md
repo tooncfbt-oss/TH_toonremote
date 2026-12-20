@@ -8,7 +8,7 @@ Compiled native DLLs in `lib/` are bundled under NVDA's *Non-GPL Components in P
 
 ---
 
-## 64-bit Build (`TH_toonremote-1.1.3.nvda-addon`, NVDA 2026.1–2026.3)
+## 64-bit Build (`TH_toonremote.nvda-addon`, NVDA 2026.1–2026.3)
 
 | Component | Version / Source | License | Bundled License File |
 |---|---|---|---|
@@ -21,7 +21,7 @@ Compiled native DLLs in `lib/` are bundled under NVDA's *Non-GPL Components in P
 
 ---
 
-## 32-bit Build (`TH_toonremote-1.1.3.1-nvda2024.nvda-addon`, NVDA 2024.1–2025.3)
+## 32-bit Build (`TH_toonremote-nvda2024.nvda-addon`, NVDA 2024.1–2025.3)
 
 Built from exact upstream commits/tags for 32-bit Windows (`x86-windows-gnu`):
 
